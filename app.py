@@ -79,9 +79,35 @@ if os.name == "nt":
 
         _K32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
         _K32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+
+        _K32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        _K32.CreateMutexW.restype = wintypes.HANDLE
     except Exception:
         _U32 = None
         _K32 = None
+
+
+_INSTANCE_MUTEX = None
+
+
+def _acquire_single_instance(name="Local\\PrivateDictationSingleInstanceMutex"):
+    """Pastikan hanya 1 instance aplikasi berjalan (cegah double-hook & pengetikan ganda)."""
+    global _INSTANCE_MUTEX
+    if _K32 is None:
+        return True
+    try:
+        ctypes.set_last_error(0)
+        h = _K32.CreateMutexW(None, False, name)
+        if not h:
+            return True
+        err = ctypes.get_last_error()
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            _K32.CloseHandle(h)
+            return False
+        _INSTANCE_MUTEX = h
+        return True
+    except Exception:
+        return True
 
 
 def _trim_working_set():
@@ -455,6 +481,23 @@ def _clamp_sensitivity(val):
         return -45
 
 
+def _clamp_float(val, lo, hi, default):
+    try:
+        v = float(val)
+        if v != v:  # NaN
+            return default
+        return max(lo, min(hi, v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_int(val, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return default
+
+
 def _apply_gain(audio, gain):
     if gain is None or abs(gain - 1.0) < 1e-4 or len(audio) == 0:
         return audio
@@ -500,6 +543,15 @@ def load_config():
         merged["cadel_mode"] = bool(merged.get("cadel_mode", True))
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
+        merged["live_interval"] = _clamp_float(merged.get("live_interval", 0.8), 0.25, 5.0, 0.8)
+        merged["live_max_duty"] = _clamp_float(merged.get("live_max_duty", 0.5), 0.1, 0.95, 0.5)
+        merged["live_beam"] = _clamp_int(merged.get("live_beam", 2), 1, 8, 2)
+        merged["live_max_buffer"] = _clamp_float(merged.get("live_max_buffer", 10), 4.0, 25.0, 10.0)
+        merged["min_voice_rms"] = _clamp_float(merged.get("min_voice_rms", 0.01), 0.001, 0.2, 0.01)
+        merged["idle_unload_minutes"] = _clamp_float(merged.get("idle_unload_minutes", 5), 0.0, 240.0, 5.0)
+        merged["whisper_cpu_threads"] = _clamp_int(merged.get("whisper_cpu_threads", 4), 1, 32, 4)
+        merged["llama_threads"] = _clamp_int(merged.get("llama_threads", 4), 1, 32, 4)
+        merged["temperature"] = _clamp_float(merged.get("temperature", 0.2), 0.0, 1.5, 0.2)
         if "perf_profile" not in data:  # migrasi sekali: config lama -> preset 'seimbang' (lebih ringan)
             merged.update(PRESETS["seimbang"])
             merged["perf_profile"] = "seimbang"
@@ -862,8 +914,8 @@ class VoiceProcessor:
         spec = np.fft.rfft(frame * _STFT_WIN)
         pwr = (spec.real * spec.real + spec.imag * spec.imag).astype("float32")
 
-        # Batas atas inisialisasi noise agar ucapan langsung di detik ke-0 tidak dianggap noise
-        max_init = np.float32(0.04 * 0.04 * _STFT_N * 0.5)
+        # Batas atas inisialisasi noise agar ucapan langsung di detik ke-0 (termasuk mic pelan) tidak dianggap noise
+        max_init = np.float32(0.015 * 0.015 * _STFT_N * 0.5)
         if self._noise_psd is None:
             self._noise_psd = np.minimum(np.maximum(pwr, 1e-10), max_init)
             self._prev_clean_pwr = pwr.copy()
@@ -875,16 +927,20 @@ class VoiceProcessor:
         else:
             n_psd = self._noise_psd
             gamma_t = pwr / np.maximum(n_psd, 1e-10)
-            # Turun cepat bila ruangan makin sunyi; naik hanya bila bin dekat lantai noise (bukan ucapan)
+            # Seimbangkan turun/naik agar estimasi noise tidak bias terlalu rendah pada derau ruangan stasioner
             down_mask = pwr < n_psd
-            noise_mask = (~down_mask) & (gamma_t < 2.2)
-            beta = np.where(down_mask, 0.25, np.where(noise_mask, 0.06, 0.0015)).astype("float32")
+            noise_mask = (~down_mask) & (gamma_t < 2.5)
+            beta = np.where(down_mask, 0.12, np.where(noise_mask, 0.08, 0.0015)).astype("float32")
             self._noise_psd = np.maximum(n_psd + beta * (pwr - n_psd), 1e-10)
 
         n_psd = np.maximum(self._noise_psd, 1e-10)
         gamma = np.minimum(pwr / n_psd, 100.0)
         prev_xi = self._prev_clean_pwr / n_psd
-        xi = dd_alpha * prev_xi + (1.0 - dd_alpha) * np.maximum(gamma - 1.0, 0.0)
+        post_snr = np.maximum(gamma - 1.0, 0.0)
+        xi = dd_alpha * prev_xi + (1.0 - dd_alpha) * post_snr
+        # Fast-onset hanya saat energi frame keseluruhan jelas berupa ucapan (>+10 dB di atas lantai noise)
+        if float(pwr.sum()) > float(n_psd.sum()) * 12.0:
+            xi = np.maximum(xi, np.float32(0.35) * post_snr)
 
         g = xi / (xi + over_sub)
         np.clip(g, g_floor, 1.0, out=g)
@@ -905,21 +961,25 @@ class VoiceProcessor:
         if n == 0:
             return block
         rms = float(np.sqrt(np.dot(block, block) / n))
-        # Lacak lantai kebisingan untuk Auto Sensitivity
+        # Lacak lantai kebisingan untuk Auto Sensitivity (adaptif naik pelan bila noise ruangan naik)
         if rms < self._noise_rms:
-            self._noise_rms = 0.75 * self._noise_rms + 0.25 * rms
+            self._noise_rms = max(0.001, 0.75 * self._noise_rms + 0.25 * rms)
         elif rms < self._noise_rms * 2.0:
             self._noise_rms = 0.96 * self._noise_rms + 0.04 * rms
+        elif rms < 0.06:
+            self._noise_rms = 0.995 * self._noise_rms + 0.005 * rms
 
         if self.auto_sens:
-            thr = max(0.0025, min(0.025, self._noise_rms * 1.9))
+            min_floor = 0.004 * max(1.0, self.gain)
+            thr = max(min_floor, min(0.15, self._noise_rms * 2.4))
             gate_enabled = self.ns_mode != "off"
         else:
             thr = 10.0 ** (self.sens_db / 20.0)
             gate_enabled = self.sens_db > -60
 
+        active_speech = rms >= thr
         if gate_enabled:
-            if rms >= thr:
+            if active_speech:
                 target = 1.0
                 self._gate_hold = 16  # ~256 ms tahan agar ujung kata & jeda suku kata tidak terpotong
                 self.last_gate_open = True
@@ -944,20 +1004,25 @@ class VoiceProcessor:
         else:
             self.last_gate_open = rms >= 0.002
 
-        if self.auto_gain and self.last_gate_open and rms > 0.004:
-            desired = min(3.0, max(0.5, 0.14 / rms))
-            alpha_agc = 0.12 if desired < self._agc_gain else 0.04  # cepat turun, pelan naik
-            new_agc = self._agc_gain + alpha_agc * (desired - self._agc_gain)
-            ramp_g = np.linspace(self._agc_gain, new_agc, n, dtype="float32")
-            self._agc_gain = new_agc
-            block = block * ramp_g
-            # Soft limiter lembut di atas 0.9 agar teriakan tidak pecah/clipping
-            pk = _array_peak(block)
-            if pk > 0.9:
-                block = np.tanh(block * np.float32(1.1)).astype("float32")
+        if self.auto_gain and self.last_gate_open:
+            # Hanya naikkan/sesuaikan AGC saat benar-benar ada ucapan aktif (bukan di ekor hening gate-hold!)
+            if active_speech and rms >= max(0.015, thr * 1.4):
+                # Target RMS 0.11 memberi headroom aman agar puncak vokal tidak pecah/distorsi
+                desired = min(3.0, max(0.25, 0.11 / rms))
+                alpha_agc = 0.18 if desired < self._agc_gain else 0.04  # cepat turun bila keras, pelan naik
+                new_agc = self._agc_gain + alpha_agc * (desired - self._agc_gain)
+                ramp_g = np.linspace(self._agc_gain, new_agc, n, dtype="float32")
+                self._agc_gain = new_agc
+                block = block * ramp_g
+            elif abs(self._agc_gain - 1.0) > 1e-4:
+                block = block * np.float32(self._agc_gain)
         elif self.auto_gain and not self.last_gate_open:
             self._agc_gain += 0.02 * (1.0 - self._agc_gain)
 
+        # Soft-limiter halus di atas 0.85 (pengganti hard-clipping ±1.0 agar gelombang suara tetap bersih)
+        pk = _array_peak(block)
+        if pk > 0.85:
+            block = (np.float32(0.85) * np.tanh(block * np.float32(1.0 / 0.85))).astype("float32")
         return np.clip(block, -1.0, 1.0)
 
     def process(self, mono_16k):
@@ -967,18 +1032,23 @@ class VoiceProcessor:
         if self.gain <= 0.0:
             self.last_gate_open = False
             return np.zeros(len(x), dtype="float32")
-        x = _apply_gain(x, self.gain)
 
         if self.ns_mode == "off":
-            # Tetap proses per blok 256 sampel agar gate & AGC halus tanpa latensi STFT
+            # Tetap proses per blok 256 sampel agar gate, AGC & soft-limiter halus tanpa hard-clipping
             if self.auto_sens and not self.auto_gain:
-                self.last_gate_open = _array_peak(x) >= 0.004
-                return x
-            out = np.empty_like(x)
-            for i in range(0, len(x), _STFT_HOP):
-                out[i:i + _STFT_HOP] = self._apply_gate_and_agc(x[i:i + _STFT_HOP])
+                y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
+                pk = _array_peak(y)
+                if pk > 0.85:
+                    y = (np.float32(0.85) * np.tanh(y * np.float32(1.0 / 0.85))).astype("float32")
+                self.last_gate_open = pk >= 0.004
+                return np.clip(y, -1.0, 1.0)
+            y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
+            out = np.empty_like(y)
+            for i in range(0, len(y), _STFT_HOP):
+                out[i:i + _STFT_HOP] = self._apply_gate_and_agc(y[i:i + _STFT_HOP])
             return out
 
+        # Redam kebisingan STFT DULU sebelum gain; JANGAN hard-clip sebelum AGC/soft-limiter!
         buf = np.concatenate([self._in_buf, x])
         n_frames = (len(buf) - _STFT_N) // _STFT_HOP + 1
         if n_frames <= 0:
@@ -986,8 +1056,11 @@ class VoiceProcessor:
             return np.zeros(0, dtype="float32")
         outs = []
         pos = 0
+        g_scale = np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else None
         for _ in range(n_frames):
             clean = self._denoise_frame(buf[pos:pos + _STFT_N])
+            if g_scale is not None:
+                clean = clean * g_scale
             outs.append(self._apply_gate_and_agc(clean))
             pos += _STFT_HOP
         self._in_buf = buf[pos:].copy()
@@ -996,9 +1069,14 @@ class VoiceProcessor:
     def flush(self):
         if self.ns_mode == "off" or len(self._in_buf) <= _STFT_HOP:
             return np.zeros(0, dtype="float32")
+        if self.gain <= 0.0:
+            self._reset_stft()
+            return np.zeros(0, dtype="float32")
         rem = len(self._in_buf) - _STFT_HOP
         pad = np.zeros(_STFT_N - len(self._in_buf), dtype="float32")
         clean = self._denoise_frame(np.concatenate([self._in_buf, pad]))
+        if abs(self.gain - 1.0) >= 1e-4:
+            clean = clean * np.float32(self.gain)
         out = self._apply_gate_and_agc(clean)[:rem]
         self._reset_stft()
         return out
@@ -1053,6 +1131,9 @@ BUILTIN_HALLUCINATIONS = (
     "terima kasih telah menonton video ini", "terima kasih sudah menonton video ini",
     "terima kasih telah menyaksikan", "terima kasih sudah menyaksikan",
     "terima kasih banyak telah menonton", "terima kasih banyak sudah menonton",
+    "terima kasih atas perhatiannya", "terimakasih atas perhatiannya",
+    "terima kasih telah mendengarkan", "terima kasih sudah mendengarkan",
+    "terimakasih telah menonton", "terimakasih sudah menonton",
     "sampai jumpa di video berikutnya", "sampai jumpa di video selanjutnya",
     "sampai ketemu di video berikutnya", "sampai ketemu di video selanjutnya",
     "sampai jumpa lagi di video berikutnya", "sampai jumpa lagi di video selanjutnya",
@@ -1065,15 +1146,21 @@ BUILTIN_HALLUCINATIONS = (
     "thanks for watching", "thank you for watching", "please subscribe",
     "don t forget to subscribe", "see you in the next video", "like and subscribe",
 )
-# Frasa yang hanya dibuang jika berdiri sendiri (seluruh teks) pada segmen singkat/ragu
+# Frasa yang dibuang bila berdiri sendiri di audio lemah/hening atau menempel di ujung jeda sunyi
 STANDALONE_HALLUCINATIONS = frozenset((
     ("selamat", "menikmati"),
     ("selamat", "menyaksikan"),
     ("terima", "kasih"),
+    ("terimakasih",),
     ("terima", "kasih", "banyak"),
+    ("terimakasih", "banyak"),
+    ("terima", "kasih", "semuanya"),
+    ("terimakasih", "semuanya"),
     ("sampai", "jumpa"),
     ("sampai", "jumpa", "lagi"),
     ("selamat", "tinggal"),
+    ("thanks",),
+    ("thank", "you"),
     ("musik",),
     ("music",),
     ("tepuk", "tangan"),
@@ -1210,7 +1297,7 @@ def has_voice(x, thr, min_frames=5):
 
 
 def drop_unvoiced_words(words, buf, thr):
-    """Buang kata yang durasinya ~0 atau terletak di atas audio hening (ciri halusinasi)."""
+    """Buang kata yang durasinya ~0 atau terletak di atas audio hening (ciri halusinasi Whisper)."""
     out = []
     for w in words:
         s_idx = max(0, int(w[0] * TARGET_SR))
@@ -1263,6 +1350,119 @@ def strip_hallucination(words, phrases, allow_standalone_drop=False):
     return words
 
 
+def _is_standalone_hallu_tokens(words):
+    toks_tuple = tuple(tok for w in words if (tok := _norm(w[2])))
+    return toks_tuple in STANDALONE_HALLUCINATIONS
+
+
+def _strip_overlap_prefix(recent, new, max_k=8, before_commit=None):
+    """Buang tumpang tindih kata di awal `new` yang mengulang akhir `recent` (terpanjang dulu + gabung kata),
+    sambil tetap meloloskan kata ulang asli ('jalan jalan') bila kata pertamanya masih utuh di `before_commit`."""
+    if not recent or not new:
+        return new
+    r_norms = [_norm(x[2]) for x in recent if _norm(x[2])]
+    n_pairs = [(idx, tok) for idx, x in enumerate(new) if (tok := _norm(x[2]))]
+    if not r_norms or not n_pairs:
+        return new
+    n_norms = [t for _, t in n_pairs]
+    b_norms = [_norm(x[2]) for x in (before_commit or []) if _norm(x[2])]
+    limit = min(len(r_norms), len(n_norms), max_k)
+    for k in range(limit, 0, -1):
+        if r_norms[-k:] == n_norms[:k]:
+            # Bila k==1 dan kata sebelum commit_end masih utuh berakhiran kata yang sama -> reduplikasi asli ('jalan jalan')
+            if k == 1 and b_norms and b_norms[-1] == r_norms[-1]:
+                continue
+            cut_idx = n_pairs[k - 1][0] + 1
+            return new[cut_idx:]
+    r_tail2 = "".join(r_norms[-2:]) if len(r_norms) >= 2 else ""
+    if r_tail2 and n_norms[0] == r_tail2:
+        return new[n_pairs[0][0] + 1:]
+    if len(n_norms) >= 2 and "".join(n_norms[:2]) == r_norms[-1]:
+        return new[n_pairs[1][0] + 1:]
+    return new
+
+
+def _span_rms(span_words, buf):
+    if not span_words or buf is None or len(buf) == 0:
+        return 0.0
+    s_idx = max(0, int(min(w[0] for w in span_words) * TARGET_SR))
+    e_idx = min(len(buf), max(s_idx, int(max(w[1] for w in span_words) * TARGET_SR)))
+    seg = buf[s_idx:e_idx]
+    if len(seg) == 0:
+        return 0.0
+    return float(np.sqrt(np.dot(seg, seg) / len(seg)))
+
+
+def _span_is_weak_ghost(span_words, buf, thr, min_dur=0.45, min_strong_frames=20):
+    if not span_words:
+        return True
+    dur = max(0.0, max(w[1] for w in span_words) - min(w[0] for w in span_words))
+    if dur < min_dur:
+        return True
+    # Tolak bila ada kata bersuku-kata banyak (mis. 'kasih' = 60ms) yang mustahil diucapkan manusia
+    for w in span_words:
+        tok = _norm(w[2])
+        if len(tok) >= 4 and (w[1] - w[0]) < 0.10:
+            return True
+    s_idx = max(0, int(min(w[0] for w in span_words) * TARGET_SR))
+    e_idx = min(len(buf), max(s_idx, int(max(w[1] for w in span_words) * TARGET_SR)))
+    seg = buf[s_idx:e_idx]
+    if len(seg) < FRAME:
+        return True
+    fe = _frame_energy(seg)
+    strong_thr = max(thr * 2.5, 0.025)
+    if int((fe >= strong_thr * strong_thr).sum()) < min_strong_frames:
+        return True
+    # Cek Zero-Crossing Rate pada bagian bersuara: dengungan murni/rumble (<0.045) tidak punya konsonan (t/r/k/s)
+    voiced_mask = fe >= strong_thr * strong_thr
+    n_f = len(fe)
+    frames = seg[: n_f * FRAME].reshape(n_f, FRAME)[voiced_mask]
+    if len(frames) == 0:
+        return True
+    zc = float(np.mean((frames[:, 1:] * frames[:, :-1]) < 0.0))
+    if zc < 0.045:
+        return True
+    return False
+
+
+def _is_ghost_standalone(words, buf, thr):
+    """True bila seluruh kata baru hanyalah frasa rawan-halusinasi ('Terimakasih', dll.) di atas audio lemah/singkat."""
+    if not words or not _is_standalone_hallu_tokens(words):
+        return False
+    return _span_is_weak_ghost(words, buf, thr)
+
+
+def _strip_trailing_ghost_hallu(words, buf, thr):
+    """Buang frasa 'Terimakasih' / 'Terima kasih' / dll. baik yang berdiri sendiri maupun yang menempel di akhir jeda."""
+    if not words:
+        return words
+    if _is_ghost_standalone(words, buf, thr):
+        return []
+    words = list(words)
+    non_empty = [(idx, tok) for idx, w in enumerate(words) if (tok := _norm(w[2]))]
+    if not non_empty:
+        return []
+    toks = [t for _, t in non_empty]
+    for plen in (3, 2, 1):
+        if len(toks) > plen and tuple(toks[-plen:]) in STANDALONE_HALLUCINATIONS:
+            start_i = non_empty[-plen][0]
+            tail_words = words[start_i:]
+            prev_words = words[:start_i]
+            prev_word = words[non_empty[-plen - 1][0]]
+            gap = max(0.0, tail_words[0][0] - prev_word[1])
+            if _span_is_weak_ghost(tail_words, buf, thr, min_dur=0.30, min_strong_frames=8):
+                return prev_words
+            if gap >= 0.40:
+                tail_rms = _span_rms(tail_words, buf)
+                prev_rms = _span_rms(prev_words, buf)
+                if (
+                    _span_is_weak_ghost(tail_words, buf, thr, min_dur=0.40, min_strong_frames=14)
+                    or tail_rms < max(thr * 4.5, 0.045, prev_rms * 0.45)
+                ):
+                    return prev_words
+    return words
+
+
 def seg_conf_ok(seg):
     """Keyakinan Whisper sendiri: tolak segmen yang kemungkinan besar 'bukan ucapan' / halusinasi."""
     nsp = getattr(seg, "no_speech_prob", 0.0)
@@ -1279,8 +1479,8 @@ def seg_conf_ok(seg):
     return True
 
 
-VAD_PARAMS = dict(threshold=0.45, min_speech_duration_ms=100, min_silence_duration_ms=350, speech_pad_ms=250)
-VAD_PARAMS_SOFT = dict(threshold=0.32, min_speech_duration_ms=80, min_silence_duration_ms=350, speech_pad_ms=250)
+VAD_PARAMS = dict(threshold=0.52, min_speech_duration_ms=160, min_silence_duration_ms=350, speech_pad_ms=200)
+VAD_PARAMS_SOFT = dict(threshold=0.38, min_speech_duration_ms=120, min_silence_duration_ms=350, speech_pad_ms=200)
 
 
 def collapse_repeats(words, max_rep=3):
@@ -1445,20 +1645,29 @@ class LiveSession(threading.Thread):
 
     def run(self):
         cfg = self.engine.cfg
-        interval = float(cfg.get("live_interval", 0.8))
-        duty = min(0.95, max(0.1, float(cfg.get("live_max_duty", 0.5))))
+        interval = _clamp_float(cfg.get("live_interval", 0.8), 0.25, 5.0, 0.8)
+        duty = _clamp_float(cfg.get("live_max_duty", 0.5), 0.1, 0.95, 0.5)
+        next_step_t = time.time()
         while not self.stop_evt.is_set():
-            t0 = time.time()
             try:
                 self._ingest()
-                if len(self.buf) >= int(0.8 * TARGET_SR) and len(self.buf) - self.last_len >= int(0.3 * TARGET_SR):
+                now = time.time()
+                if (
+                    now >= next_step_t
+                    and len(self.buf) >= int(0.8 * TARGET_SR)
+                    and len(self.buf) - self.last_len >= int(0.3 * TARGET_SR)
+                ):
+                    t0 = now
                     self.last_len = len(self.buf)
                     self._step(final=False)
+                    busy = time.time() - t0
+                    # GPU tidak boleh dipakai terus-menerus: sisakan waktu istirahat sebanding lamanya decode
+                    next_step_t = time.time() + max(0.05, interval - busy, busy * (1.0 / duty - 1.0))
             except Exception:
                 write_log("Live step error: " + traceback.format_exc())
-            busy = time.time() - t0
-            # GPU tidak boleh dipakai terus-menerus: sisakan waktu istirahat sebanding lamanya decode
-            self.stop_evt.wait(max(0.05, interval - busy, busy * (1.0 / duty - 1.0)))
+                next_step_t = time.time() + interval
+            # Pantau audio setiap ~60ms agar meter Input Level halus & antrean audio selalu kecil
+            self.stop_evt.wait(0.06)
         try:  # putaran terakhir: ambil semua sisa (termasuk kata yang belum terkonfirmasi)
             self._ingest()
             tail = self.dsp.flush()
@@ -1471,7 +1680,9 @@ class LiveSession(threading.Thread):
             if len(self.buf) >= int(0.3 * TARGET_SR):
                 self._step(final=True)
             elif self.prev_new:
-                self._commit(self.prev_new, emit=self._filter_commit(self.prev_new))
+                cleaned = _strip_trailing_ghost_hallu(self.prev_new, self.buf, float(cfg.get("min_voice_rms", 0.01)))
+                if cleaned:
+                    self._commit(cleaned, emit=self._filter_commit(cleaned))
                 self.prev_new = []
                 self.engine.on_live_partial("", self.test_only)
         except Exception:
@@ -1507,17 +1718,43 @@ class LiveSession(threading.Thread):
                 return  # belum ada suara sungguhan (hanya hening / klik tombol) -> jangan beri kesempatan Whisper berhalusinasi
 
         # Cek audio BELUM TERKONFIRMASI (lewati ~100ms ekor kata terakhir): kalau hening, jangan panggil Whisper!
-        commit_cut = min(len(self.buf), max(0, int(self.commit_end * TARGET_SR)))
+        commit_cut = min(len(self.buf), max(0, int((self.commit_end + (0.02 if self.committed else 0.0)) * TARGET_SR)))
         probe_start = min(len(self.buf), int((self.commit_end + (0.10 if self.committed else 0.0)) * TARGET_SR))
         uncommitted_audio = self.buf[commit_cut:]
-        uncommitted_has_voice = has_voice(self.buf[probe_start:], thr, min_frames=4)
+        probe_audio = self.buf[probe_start:]
+        uncommitted_has_voice = (
+            _array_peak(probe_audio) >= max(0.015, thr * 1.5)
+            and has_voice(probe_audio, thr, min_frames=4)
+        )
+        # JANGAN pernah mem-bypass LocalAgreement-2!
+        # Bila tebakan sementara (prev_new) gagal disepakati 2x setelah hening >= 1.6 dtk, BUANG (bukan diketik!)
+        if not final and self.prev_new:
+            last_w_end = max(w[1] for w in self.prev_new)
+            tail_start = min(len(self.buf), int((last_w_end + 0.15) * TARGET_SR))
+            tail_after = self.buf[tail_start:]
+            if len(tail_after) >= int(1.6 * TARGET_SR) and float(_frame_energy(tail_after).max(initial=0.0)) < thr * thr:
+                self.commit_end = max(self.commit_end, last_w_end)
+                self.prev_new = []
+                self.engine.on_live_partial("", self.test_only)
+                keep_tail = int(0.3 * TARGET_SR)
+                cut = max(min(len(self.buf), int((self.commit_end + 0.02) * TARGET_SR)), len(self.buf) - keep_tail)
+                self._trim_to(cut)
+                return
+
         if not self.prev_new and not uncommitted_has_voice:
             if not final:
-                if self.committed and self.commit_end >= 3.0 and len(uncommitted_audio) >= TARGET_SR:
-                    self._trim_to(commit_cut)
+                # Setelah jeda hening >= 0.8 dtk pasca-kalimat terkonfirmasi, potong buffer lama + hening berlebih
+                # agar kalimat berikutnya mulai dari buffer bersih (cegah callback kalimat lama & celah hening panjang)
+                if self.committed and len(uncommitted_audio) >= int(0.8 * TARGET_SR):
+                    cut = max(commit_cut, len(self.buf) - int(0.3 * TARGET_SR))
+                    self._trim_to(cut)
+                elif not self.committed and len(self.buf) > int(1.5 * TARGET_SR):
+                    self.buf = self.buf[-int(0.4 * TARGET_SR):].copy()
+                    self.last_len = len(self.buf)
+                    self._buf_has_voice = False
                 else:
                     self._maybe_trim()
-            return  # tidak ada suara baru sesudah kata terkonfirmasi -> cegah halusinasi 'Selamat menikmati' dll
+            return  # tidak ada suara baru sesudah kata terkonfirmasi -> cegah halusinasi 'Terimakasih'/'Selamat menikmati' dll
 
         if (
             not final
@@ -1525,31 +1762,38 @@ class LiveSession(threading.Thread):
             and len(self.buf) >= TARGET_SR
             and float(_frame_energy(self.buf[-TARGET_SR:]).max(initial=0.0)) < thr * thr
         ):
-            # Jeda hening >= 1 detik setelah kalimat terkonfirmasi: potong audio lama agar langkah berikut lebih ringan
-            if self.committed and self.commit_end >= 3.0:
-                self._trim_to(commit_cut)
+            if self.committed:
+                cut = max(commit_cut, len(self.buf) - int(0.3 * TARGET_SR))
+                self._trim_to(cut)
             else:
                 self._maybe_trim()
             return  # 1 detik terakhir hening & tidak ada kata menunggu -> tak perlu decode
 
-        cfg_beam = int(cfg.get("live_beam", 2))
+        cfg_beam = _clamp_int(cfg.get("live_beam", 2), 1, 8, 2)
         if cfg.get("cadel_mode", True) and cfg.get("perf_profile", "seimbang") != "hemat":
             cfg_beam = max(2, cfg_beam)
         beam = 5 if final else cfg_beam
-        words = self.engine.transcribe_words(self.buf, self._tail(), beam)
+        # Jangan kirim tail teks lama ke initial_prompt (large-v3-turbo rawan memanggil ulang/echo kalimat sebelumnya)
+        words = self.engine.transcribe_words(self.buf, "", beam)
         # Buang halusinasi SEBELUM dan SESUDAH drop_unvoiced_words agar frasa yang terpotong sebagian tidak lolos
-        words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(self.buf, thr * 1.5, min_frames=8))
+        weak_buf = not has_voice(self.buf, max(thr * 1.8, 0.018), min_frames=10)
+        words = strip_hallucination(words, phrases, allow_standalone_drop=weak_buf)
         words = drop_unvoiced_words(words, self.buf, thr)
-        words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(self.buf, thr * 1.5, min_frames=8))
+        words = strip_hallucination(words, phrases, allow_standalone_drop=weak_buf)
         words = collapse_repeats(words)
-        new = [w for w in words if w[0] > self.commit_end - 0.1]
+        if self.commit_end > 0.0:
+            before_commit = [w for w in words if w[1] <= self.commit_end + 0.04]
+            new = [
+                w for w in words
+                if 0.5 * (w[0] + w[1]) > self.commit_end - 0.03 and w[1] > self.commit_end + 0.02
+            ]
+        else:
+            before_commit = []
+            new = list(words)
         recent = self.committed if self.committed else self._recent_committed
-        if new and recent and new[0][0] - self.commit_end < 0.25:  # tumpang tindih = duplikat; jeda >0.25s = kata ulang asli
-            c, n = len(recent), len(new)
-            for i in range(1, min(c, n, 5) + 1):
-                if [_norm(x[2]) for x in recent[-i:]] == [_norm(x[2]) for x in new[:i]]:
-                    new = new[i:]
-                    break
+        if new and recent and (new[0][0] - self.commit_end < 0.65):
+            new = _strip_overlap_prefix(recent, new, max_k=8, before_commit=before_commit)
+        new = _strip_trailing_ghost_hallu(new, self.buf, thr)
         if final:
             commit, self.prev_new = new, []
         else:
@@ -1584,13 +1828,16 @@ class LiveSession(threading.Thread):
     def _commit(self, words, emit=None):
         emit = words if emit is None else emit
         text = "".join(w[2] for w in emit)
-        if text:
+        if text and text.strip():
             if not self.all_text:
                 text = text.lstrip()
             elif not self.all_text[-1].isspace() and not text[0].isspace() and text[0] not in ".,!?;:)]}\"'":
                 text = " " + text
+        else:
+            text = ""
         self.committed += words  # kata yang dibuang tetap memajukan posisi, supaya tidak macet
-        self._recent_committed = (self._recent_committed + words)[-8:]
+        if emit:
+            self._recent_committed = (self._recent_committed + emit)[-8:]
         self.commit_end = max(self.commit_end, max(w[1] for w in words))
         if text:
             self.all_text += text
@@ -1602,7 +1849,11 @@ class LiveSession(threading.Thread):
             return
         shift = cut / TARGET_SR
         if self.prev_new:
-            self.prev_new = [(max(0.0, w[0] - shift), max(0.0, w[1] - shift), w[2]) for w in self.prev_new]
+            self.prev_new = [
+                (max(0.0, w[0] - shift), max(0.0, w[1] - shift), w[2])
+                for w in self.prev_new
+                if w[1] > shift + 0.02
+            ]
         self.trim_idx = len(self.all_text)
         self.buf = self.buf[cut:].copy()  # .copy() melepas memori buffer lama seketika
         self.committed, self.commit_end, self.last_len = [], 0.0, len(self.buf)
@@ -1611,14 +1862,14 @@ class LiveSession(threading.Thread):
     def _maybe_trim(self):
         dur = len(self.buf) / TARGET_SR
         if dur > float(self.engine.cfg.get("live_max_buffer", 12)) and self.committed:
-            cut = int(self.commit_end * TARGET_SR)
+            cut = int((self.commit_end + 0.02) * TARGET_SR)
         elif dur > 25:
             if self.prev_new:
                 self._commit(self.prev_new, emit=self._filter_commit(self.prev_new))
                 self.prev_new = []
-                cut = int(self.commit_end * TARGET_SR)
+                cut = int((self.commit_end + 0.02) * TARGET_SR)
             else:
-                cut = max(int(self.commit_end * TARGET_SR), len(self.buf) - 3 * TARGET_SR)
+                cut = max(int((self.commit_end + 0.02) * TARGET_SR), len(self.buf) - 3 * TARGET_SR)
         else:
             return
         self._trim_to(cut)
@@ -2077,7 +2328,9 @@ class DictationEngine:
         self.live_tentative = ""
         self.last_status = "Memuat model..."
         self._key_down = False
+        self._last_hk_down_ts = 0.0
         self._is_typing = False
+        self._interacted = True
         self._last_typed = 0.0
         self._last_typed_hwnd = 0
         self._first_emit = True
@@ -2358,8 +2611,8 @@ class DictationEngine:
                     time.time() - self._last_typed < 60
                     and cur_hwnd
                     and cur_hwnd == self._last_typed_hwnd
-                    and not self._dirty
-                ):  # sambung ke dikte sebelumnya di jendela yang sama
+                    and not self._interacted
+                ):  # sambung ke dikte sebelumnya hanya bila user belum mengetik/klik di antara dua dikte
                     text = " " + text.lstrip()
                 self._fg_hwnd = cur_hwnd
                 self._dirty = False
@@ -2373,6 +2626,7 @@ class DictationEngine:
             finally:
                 self._last_typed = time.time()
                 self._last_typed_hwnd = cur_hwnd
+                self._interacted = False
                 self._is_typing = False
             self.session_typed += text
 
@@ -2568,6 +2822,7 @@ class DictationEngine:
             for vk in (1, 2, 4, 5, 6):
                 if get_key(vk) & 0x8001:
                     self._dirty = True
+                    self._interacted = True
                     break
             self._stop_evt.wait(0.05)
 
@@ -2623,10 +2878,9 @@ class DictationEngine:
             self._whisper_loading_done.set()
 
     def _prompt(self, tail=""):
-        # Hindari memasukkan daftar kata panjang ke initial_prompt (rawan diulang Whisper saat hening);
-        # istilah kamus dikirim lewat parameter hotwords, sedangkan prompt cukup tail percakapan asli.
-        if tail and tail.strip():
-            return tail.strip()
+        # Jangan kirim kalimat lama ke initial_prompt: pada Whisper large-v3-turbo, initial_prompt
+        # sering membuat model memanggil ulang (callback/echo) kata yang sudah lewat saat ada jeda.
+        # Istilah khusus tetap dikirim aman lewat parameter hotwords.
         return None
 
     def _hotwords(self):
@@ -2665,12 +2919,11 @@ class DictationEngine:
             initial_prompt=self._prompt(),
             hotwords=self._hotwords(),
             condition_on_previous_text=False,
-            no_speech_threshold=0.50,
-            log_prob_threshold=-1.0,
-            compression_ratio_threshold=2.2,
-            repetition_penalty=1.1,
-            no_repeat_ngram_size=3,
-            temperature=[0.0, 0.2, 0.4],
+            no_speech_threshold=0.45,
+            log_prob_threshold=-0.85,
+            compression_ratio_threshold=2.0,
+            repetition_penalty=1.0,
+            temperature=0.0,
         )
         thr = float(self.cfg.get("min_voice_rms", 0.01))
         phrases = self.cfg.get("hallucination_phrases", DEFAULT_HALLU)
@@ -2681,13 +2934,22 @@ class DictationEngine:
             for s in segs:
                 if not seg_conf_ok(s):
                     continue
+                seg_txt = s.text.strip()
+                seg_toks = tuple(t for t in _WORD_RE.findall(seg_txt.lower()) if t)
+                nsp = getattr(s, "no_speech_prob", 0.0)
+                alp = getattr(s, "avg_logprob", 0.0)
+                if seg_toks in STANDALONE_HALLUCINATIONS and (nsp > 0.15 or alp < -0.50):
+                    continue
                 s_idx = max(0, int(s.start * TARGET_SR))
                 e_idx = max(s_idx, int(s.end * TARGET_SR))
-                if _seg_has_voice(audio[s_idx:e_idx], thr):
-                    parts.append(s.text.strip())
+                seg_audio = audio[s_idx:e_idx]
+                if seg_toks in STANDALONE_HALLUCINATIONS and _span_is_weak_ghost([(s.start, s.end, seg_txt)], audio, thr):
+                    continue
+                if _seg_has_voice(seg_audio, thr):
+                    parts.append(seg_txt)
             text = " ".join(parts).strip()
             words = [(0, 0, t) for t in text.split()]
-            words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(audio, thr * 1.5, min_frames=8))
+            words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(audio, max(thr * 1.8, 0.018), min_frames=10))
             words = collapse_repeats(words)
             return " ".join(w[2] for w in words)
 
@@ -2703,13 +2965,12 @@ class DictationEngine:
             initial_prompt=self._prompt(tail),
             hotwords=self._hotwords(),
             condition_on_previous_text=False,
-            no_speech_threshold=0.50,
-            log_prob_threshold=-1.0,
-            compression_ratio_threshold=2.2,
-            repetition_penalty=1.1,
-            no_repeat_ngram_size=3,
-            hallucination_silence_threshold=1.5,
-            temperature=[0.0, 0.2, 0.4],  # fallback suhu = obat loop pengulangan
+            no_speech_threshold=0.45,
+            log_prob_threshold=-0.85,
+            compression_ratio_threshold=2.0,
+            repetition_penalty=1.0,
+            hallucination_silence_threshold=1.0,
+            temperature=0.0,  # deterministik: JANGAN sampling acak 0.2/0.4 yang mengarang kata saat ragu
         )
 
         def fn():
@@ -2719,9 +2980,19 @@ class DictationEngine:
                 if not seg_conf_ok(s):
                     continue
                 nsp = getattr(s, "no_speech_prob", 0.0)
-                for w in (s.words or []):
-                    # Buang kata 'hantu' probabilitas sangat rendah saat Whisper ragu ada suara
-                    if nsp > 0.25 and getattr(w, "probability", 1.0) < 0.08:
+                alp = getattr(s, "avg_logprob", 0.0)
+                seg_words = list(s.words or [])
+                seg_toks = tuple(tok for w in seg_words if (tok := _norm(w.word)))
+                # Tolak segmen 'Terimakasih' / 'Selamat menikmati' mandiri kecuali Whisper sangat yakin
+                if seg_toks in STANDALONE_HALLUCINATIONS:
+                    probs = [float(getattr(w, "probability", 1.0)) for w in seg_words]
+                    avg_p = (sum(probs) / len(probs)) if probs else 0.0
+                    if nsp > 0.15 or alp < -0.50 or avg_p < 0.75:
+                        continue
+                for w in seg_words:
+                    p = float(getattr(w, "probability", 1.0))
+                    # Buang kata 'hantu' probabilitas rendah
+                    if p < 0.08 or (nsp > 0.15 and p < 0.20):
                         continue
                     out.append((float(w.start), float(w.end), w.word))
             return out
@@ -2844,10 +3115,12 @@ class DictationEngine:
 
             def _mon_cb(d, _f, _t, _s):
                 try:
+                    res = res_holder["res"]
+                    if res is None:
+                        return  # tunggu sampai Resampler selesai diinisialisasi dengan sample rate asli stream
                     mono = d.mean(axis=1) if d.ndim > 1 else d
                     mono = mono if mono.dtype == np.float32 else mono.astype("float32")
-                    res = res_holder["res"]
-                    mono16 = res.push(mono) if res is not None else mono
+                    mono16 = res.push(mono)
                     if len(mono16) == 0:
                         return
                     dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
@@ -2883,7 +3156,14 @@ class DictationEngine:
                 except Exception:
                     pass
         if self._mon_btn is not None:
-            self.ui(lambda: self._mon_btn is not None and self._mon_btn.winfo_exists() and self._mon_btn.config(text="Cek Mic (Live)"))
+            self.ui(
+                lambda: (
+                    not self._mon_active
+                    and self._mon_btn is not None
+                    and self._mon_btn.winfo_exists()
+                    and self._mon_btn.config(text="Cek Mic (Live)")
+                )
+            )
 
     def refresh_devices(self):
         if self.recording:
@@ -2922,12 +3202,14 @@ class DictationEngine:
             res_holder = {"res": None}
 
             def _test_cb(d, _f, _t, _s):
+                res = res_holder["res"]
+                if res is None:
+                    return
                 chunks.append(d.copy())
                 try:
                     mono = d.mean(axis=1) if d.ndim > 1 else d
                     mono = mono if mono.dtype == np.float32 else mono.astype("float32")
-                    res = res_holder["res"]
-                    mono16 = res.push(mono) if res is not None else mono
+                    mono16 = res.push(mono)
                     if len(mono16):
                         dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
                         clean = dsp.process(mono16)
@@ -3075,6 +3357,7 @@ class DictationEngine:
                 self.ui(self._render_live)
             held, self._held = self._held, ""
             if self._clip_touched and self._clip_backup is not None and not held:
+                time.sleep(0.25)  # beri waktu Chrome/Electron menyelesaikan pembacaan Ctrl+V terakhir
                 _clip_copy(self._clip_backup)
             self._clip_backup = None
             self._clip_touched = False
@@ -3211,6 +3494,7 @@ class DictationEngine:
             finally:
                 self._last_typed = time.time()
                 self._last_typed_hwnd = cur_hwnd
+                self._interacted = False
                 self._is_typing = False
 
     # ---- hotkey (1 tombol, bebas dipilih) ----
@@ -3221,9 +3505,13 @@ class DictationEngine:
         """Idempotent: aman dipanggil dari filter DAN dari callback pynput."""
         push = self._push_mode
         if pressed:
-            if self._key_down:
+            now = time.time()
+            # Bila WM_KEYUP pernah hilang (mis. UAC / Lock Screen / jendela Admin), jangan biarkan hotkey macet
+            if self._key_down and (now - self._last_hk_down_ts) <= 1.2:
+                self._last_hk_down_ts = now
                 return
             self._key_down = True
+            self._last_hk_down_ts = now
             self.request("start" if push else "toggle")
         else:
             self._key_down = False
@@ -3283,8 +3571,11 @@ class DictationEngine:
                     self._finish_capture(None if vk == 0x1B else {"vk": vk, "label": vk_label(vk)})
                 return
             if vk is None or vk != self._hk_vk or not self._hk_enabled:
-                if self._watching and not self._dirty and not injected and not self._is_typing and time.time() - self._last_typed > 0.3:
-                    self._dirty = True  # pengguna menekan tombol lain -> jangan ganti teks otomatis
+                if not injected and not self._is_typing and (not self._interacted or (self._watching and not self._dirty)):
+                    if time.time() - self._last_typed > 0.3:
+                        self._interacted = True
+                        if self._watching and not self._dirty:
+                            self._dirty = True  # pengguna menekan tombol lain -> jangan ganti teks otomatis
                 return
             if injected and self._hk_ignore_inj:
                 if time.time() - self._last_inj_log > 10:  # jangan banjiri log
@@ -3341,9 +3632,11 @@ class DictationEngine:
                                     args=("Hotkey dari program lain (makro/autoclicker) diabaikan",),
                                     daemon=True,
                                 ).start()
-                    elif down and self._watching and not self._dirty and not injected and not self._is_typing:
+                    elif down and not injected and not self._is_typing and (not self._interacted or (self._watching and not self._dirty)):
                         if time.time() - self._last_typed > 0.3:
-                            self._dirty = True  # tombol lain ditekan -> jangan ganti teks otomatis
+                            self._interacted = True
+                            if self._watching and not self._dirty:
+                                self._dirty = True  # tombol lain ditekan -> jangan ganti teks otomatis
             except Exception:
                 err = traceback.format_exc()
                 threading.Thread(target=write_log, args=("Filter hotkey error: " + err,), daemon=True).start()
@@ -3544,8 +3837,8 @@ class DictationEngine:
                     return
             except Exception:
                 return
-            if isinstance(e.widget, tk.Text):
-                return  # biarkan kotak teks scroll sendiri
+            if isinstance(e.widget, (tk.Text, tk.Listbox)):
+                return  # biarkan kotak teks & dropdown combobox scroll sendiri
             step = int(-e.delta / 120)
             if step == 0:
                 step = -1 if e.delta > 0 else 1
@@ -3562,6 +3855,12 @@ class DictationEngine:
                 pass
             if self.settings_win is win:
                 self.settings_win = None
+                self.test_btn = None
+                self.status_label = None
+                self.mic_label = None
+                self.live_box = None
+                self.meter = None
+                self.meter_label = None
                 self.discord_slider = None
                 self.discord_sens_slider = None
                 self.discord_level = None
@@ -3605,7 +3904,6 @@ class DictationEngine:
             foreground="#666",
         ).pack(anchor="w", padx=8, pady=(0, 6))
         self._render_live()
-        self._meter_tick()
 
         # --- Mikrofon ---
         mic_box = ttk.LabelFrame(frm, text="Mikrofon")
@@ -4201,6 +4499,9 @@ class DictationEngine:
                     if k.strip():
                         kamus[k.strip()] = v.strip()
             old_sig = (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
+            old_prof = self.cfg.get("active_profile", "whisper_only")
+            old_models = dict(self.cfg.get("models", {}))
+            old_llama_cfg = (self.cfg.get("llama_threads"), self.cfg.get("low_priority"))
             if perf_var.get() != self.cfg.get("perf_profile"):
                 self.cfg.update(PRESETS[perf_var.get()])
                 self.cfg["perf_profile"] = perf_var.get()
@@ -4230,7 +4531,16 @@ class DictationEngine:
             save_config(self.cfg)
             if old_sig != (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads")):
                 threading.Thread(target=self.reload_whisper, daemon=True).start()
-            threading.Thread(target=self.apply_profile, args=(prof_var.get(),), daemon=True).start()
+            new_prof = prof_var.get()
+            need_profile_apply = (
+                new_prof != old_prof
+                or (new_prof != "whisper_only" and (
+                    self.cfg["models"].get(new_prof) != old_models.get(new_prof)
+                    or old_llama_cfg != (self.cfg.get("llama_threads"), self.cfg.get("low_priority"))
+                ))
+            )
+            if need_profile_apply:
+                threading.Thread(target=self.apply_profile, args=(new_prof,), daemon=True).start()
             if not self.session:
                 self._set_tray_status(self._ready_text())
             messagebox.showinfo("Tersimpan", "Pengaturan berhasil disimpan dan diterapkan.", parent=win)
@@ -4238,6 +4548,7 @@ class DictationEngine:
             win.destroy()
 
         ttk.Button(frm, text="Simpan & Terapkan", command=on_save).pack(pady=4)
+        self._meter_tick()
 
     def _browse_gguf(self, target_var):
         path = filedialog.askopenfilename(
@@ -4297,6 +4608,9 @@ def set_low_priority():
 
 
 if __name__ == "__main__":
+    if not _acquire_single_instance():
+        write_log("Aplikasi sudah berjalan di system tray; mencegah instance ganda.")
+        sys.exit(0)
     initial_cfg = load_config()
     if initial_cfg.get("low_priority", True):
         set_low_priority()
