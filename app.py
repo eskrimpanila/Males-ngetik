@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
 BASE_DIR = (
     os.path.dirname(sys.executable)
@@ -338,6 +338,9 @@ DEFAULT_CONFIG = {
     "auto_gain": False,  # Automatic Gain Control (AGC): ratakan volume suara pelan/keras
     "slider_color": "#5865F2",  # warna custom slider (default Discord Blurple)
     "level_color": "#23A55A",  # warna custom bar Input Level (default hijau Discord)
+    "dark_mode": True,  # tema gelap (Dark Mode) untuk jendela Pengaturan
+    "ui_font_family": "Segoe UI",  # jenis huruf antarmuka
+    "ui_font_size": 10,  # ukuran huruf antarmuka (8 - 18)
     "normalize_audio": True,
     "restore_clipboard": True,
     "live_mode": True,  # teks muncul SAAT bicara (tanpa LLM). False = tempel sekali setelah selesai (+LLM)
@@ -429,6 +432,178 @@ DISCORD_COLOR_PRESETS = (
 
 
 _NOISE_SUPPRESSION_MODES = ("off", "standar", "kuat")
+UI_FONT_CANDIDATES = (
+    "Segoe UI", "Calibri", "Arial", "Verdana", "Tahoma",
+    "Trebuchet MS", "Consolas", "Cascadia Code", "Georgia", "Times New Roman", "Courier New",
+)
+UI_FONT_SIZES = (8, 9, 10, 11, 12, 13, 14, 16, 18)
+UI_THEMES = {
+    "dark": {
+        "bg": "#1E1F22",
+        "card": "#2B2D31",
+        "fg": "#F2F3F5",
+        "muted": "#949BA4",
+        "input_bg": "#1E1F22",
+        "input_fg": "#F2F3F5",
+        "btn_bg": "#35373C",
+        "btn_active": "#4E5058",
+        "border": "#3F4147",
+        "trough": "#1A1B1E",
+        "tent": "#949BA4",
+    },
+    "light": {
+        "bg": "#F3F4F6",
+        "card": "#FFFFFF",
+        "fg": "#111827",
+        "muted": "#6B7280",
+        "input_bg": "#FFFFFF",
+        "input_fg": "#111827",
+        "btn_bg": "#E5E7EB",
+        "btn_active": "#D1D5DB",
+        "border": "#D1D5DB",
+        "trough": "#E5E7EB",
+        "tent": "#888888",
+    },
+}
+
+
+def _clamp_font_size(val):
+    try:
+        return max(8, min(18, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return 10
+
+
+def _valid_font_family(val):
+    s = str(val or "").strip()
+    return s if s else "Segoe UI"
+
+
+def _available_ui_fonts(current="Segoe UI"):
+    try:
+        installed = set(tkfont.families())
+    except Exception:
+        installed = set()
+    out = [f for f in UI_FONT_CANDIDATES if not installed or f in installed]
+    if "Segoe UI" not in out:
+        out.insert(0, "Segoe UI")
+    cur = _valid_font_family(current)
+    if cur not in out:
+        out.insert(0, cur)
+    return out
+
+
+def _set_win_dark_titlebar(win, dark):
+    """Ubah bilah judul Windows (Windows 10/11) mengikuti Dark Mode secara aman."""
+    if os.name != "nt":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.WinDLL("dwmapi")
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
+            res = dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), ctypes.c_uint(attr), ctypes.byref(val), ctypes.sizeof(val))
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+def apply_ui_theme(win, dark, font_family, font_size, accent="#5865F2"):
+    """Terapkan Dark/Light Mode + Font & Ukuran Huruf secara konsisten ke seluruh widget ttk & popup Combobox."""
+    pal = UI_THEMES["dark" if dark else "light"]
+    fam = _valid_font_family(font_family)
+    sz = _clamp_font_size(font_size)
+    acc = _valid_hex_color(accent, "#5865F2")
+    base_font = (fam, sz)
+    bold_font = (fam, sz, "bold")
+    small_font = (fam, max(8, sz - 1))
+
+    win.configure(bg=pal["bg"])
+    style = ttk.Style(win)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    style.configure(".", background=pal["bg"], foreground=pal["fg"], font=base_font, bordercolor=pal["border"])
+    style.configure("TFrame", background=pal["bg"])
+    style.configure("Card.TFrame", background=pal["card"])
+    style.configure("TLabelframe", background=pal["card"], bordercolor=pal["border"], relief="solid")
+    style.configure("TLabelframe.Label", background=pal["card"], foreground=pal["fg"], font=bold_font)
+    style.configure("TLabel", background=pal["bg"], foreground=pal["fg"], font=base_font)
+    style.configure("Card.TLabel", background=pal["card"], foreground=pal["fg"], font=base_font)
+    style.configure("Muted.TLabel", background=pal["bg"], foreground=pal["muted"], font=small_font)
+    style.configure("CardMuted.TLabel", background=pal["card"], foreground=pal["muted"], font=small_font)
+
+    style.configure("TButton", background=pal["btn_bg"], foreground=pal["fg"], bordercolor=pal["border"], font=base_font, padding=(10, 4))
+    style.map(
+        "TButton",
+        background=[("active", pal["btn_active"]), ("disabled", pal["trough"])],
+        foreground=[("disabled", pal["muted"])],
+    )
+    style.configure("TCheckbutton", background=pal["bg"], foreground=pal["fg"], font=base_font, indicatorcolor=pal["input_bg"])
+    style.map(
+        "TCheckbutton",
+        background=[("active", pal["bg"])],
+        indicatorcolor=[("selected", acc), ("!selected", pal["input_bg"])],
+    )
+    style.configure(
+        "TEntry",
+        fieldbackground=pal["input_bg"],
+        foreground=pal["input_fg"],
+        insertcolor=pal["input_fg"],
+        bordercolor=pal["border"],
+        font=base_font,
+    )
+    style.configure(
+        "TCombobox",
+        fieldbackground=pal["input_bg"],
+        background=pal["btn_bg"],
+        foreground=pal["input_fg"],
+        arrowcolor=pal["fg"],
+        bordercolor=pal["border"],
+        selectbackground=acc,
+        selectforeground="#FFFFFF",
+        font=base_font,
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", pal["input_bg"]), ("disabled", pal["trough"])],
+        foreground=[("readonly", pal["input_fg"]), ("disabled", pal["muted"])],
+        background=[("active", pal["btn_active"])],
+    )
+    style.configure(
+        "TSpinbox",
+        fieldbackground=pal["input_bg"],
+        background=pal["btn_bg"],
+        foreground=pal["input_fg"],
+        arrowcolor=pal["fg"],
+        bordercolor=pal["border"],
+        font=base_font,
+    )
+    style.configure(
+        "Vertical.TScrollbar",
+        background=pal["btn_bg"],
+        troughcolor=pal["trough"],
+        bordercolor=pal["border"],
+        arrowcolor=pal["fg"],
+    )
+    style.configure("TProgressbar", troughcolor=pal["trough"], background=acc, bordercolor=pal["border"])
+
+    # Styling dropdown popup listbox milik ttk.Combobox
+    try:
+        win.option_add("*TCombobox*Listbox.background", pal["input_bg"])
+        win.option_add("*TCombobox*Listbox.foreground", pal["input_fg"])
+        win.option_add("*TCombobox*Listbox.selectBackground", acc)
+        win.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        win.option_add("*TCombobox*Listbox.font", base_font)
+    except Exception:
+        pass
+
+    _set_win_dark_titlebar(win, dark)
+    return pal, fam, sz
 
 
 def _valid_hex_color(val, fallback):
@@ -498,6 +673,9 @@ def load_config():
         merged["input_sensitivity"] = _clamp_sensitivity(merged.get("input_sensitivity", -45))
         merged["auto_gain"] = bool(merged.get("auto_gain", False))
         merged["cadel_mode"] = bool(merged.get("cadel_mode", True))
+        merged["dark_mode"] = bool(merged.get("dark_mode", True))
+        merged["ui_font_family"] = _valid_font_family(merged.get("ui_font_family", "Segoe UI"))
+        merged["ui_font_size"] = _clamp_font_size(merged.get("ui_font_size", 10))
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
         if "perf_profile" not in data:  # migrasi sekali: config lama -> preset 'seimbang' (lebih ringan)
@@ -1052,7 +1230,9 @@ BUILTIN_HALLUCINATIONS = (
     "terima kasih telah menonton", "terima kasih sudah menonton",
     "terima kasih telah menonton video ini", "terima kasih sudah menonton video ini",
     "terima kasih telah menyaksikan", "terima kasih sudah menyaksikan",
+    "terima kasih telah mendengarkan", "terima kasih sudah mendengarkan",
     "terima kasih banyak telah menonton", "terima kasih banyak sudah menonton",
+    "terima kasih atas perhatiannya", "terimakasih atas perhatiannya",
     "sampai jumpa di video berikutnya", "sampai jumpa di video selanjutnya",
     "sampai ketemu di video berikutnya", "sampai ketemu di video selanjutnya",
     "sampai jumpa lagi di video berikutnya", "sampai jumpa lagi di video selanjutnya",
@@ -1070,7 +1250,11 @@ STANDALONE_HALLUCINATIONS = frozenset((
     ("selamat", "menikmati"),
     ("selamat", "menyaksikan"),
     ("terima", "kasih"),
+    ("terimakasih",),
     ("terima", "kasih", "banyak"),
+    ("terimakasih", "banyak"),
+    ("terima", "kasih", "semuanya"),
+    ("terimakasih", "semuanya"),
     ("sampai", "jumpa"),
     ("sampai", "jumpa", "lagi"),
     ("selamat", "tinggal"),
@@ -1082,6 +1266,8 @@ STANDALONE_HALLUCINATIONS = frozenset((
     ("subtitles",),
     ("subtitle",),
     ("subscribe",),
+    ("thanks",),
+    ("thank", "you"),
 ))
 _BRACKET_SFX_RE = re.compile(
     r"^\s*(?:[\(\[\{]\s*(?:musik|music|tepuk tangan|applause|laughter|tertawa|suara musik|hening|silence|inaudible|noise|beep)\s*[\)\]\}]|[♪♫]+[\s♪♫]*)[\s\.,!?]*$",
@@ -1261,6 +1447,53 @@ def strip_hallucination(words, phrases, allow_standalone_drop=False):
         if toks_tuple in STANDALONE_HALLUCINATIONS:
             return []
     return words
+
+
+def _is_standalone_hallu_tokens(words):
+    toks_tuple = tuple(tok for w in words if (tok := _norm(w[2])))
+    return toks_tuple in STANDALONE_HALLUCINATIONS
+
+
+def _strip_overlap_prefix(recent, new, max_k=8):
+    """Buang tumpang tindih kata di awal `new` yang mengulang akhir `recent` (terpanjang dulu + gabung kata)."""
+    if not recent or not new:
+        return new
+    r_norms = [_norm(x[2]) for x in recent if _norm(x[2])]
+    n_pairs = [(idx, tok) for idx, x in enumerate(new) if (tok := _norm(x[2]))]
+    if not r_norms or not n_pairs:
+        return new
+    n_norms = [t for _, t in n_pairs]
+    # 1. Cocokkan irisan terpanjang dulu (mis. ['ya','oke','ya'] jangan cuma potong 1 kata)
+    limit = min(len(r_norms), len(n_norms), max_k)
+    for k in range(limit, 0, -1):
+        if r_norms[-k:] == n_norms[:k]:
+            cut_idx = n_pairs[k - 1][0] + 1
+            return new[cut_idx:]
+    # 2. Cocokkan gabungan kata (mis. recent=['di','sana'] vs new=['disana'] atau sebaliknya)
+    r_tail2 = "".join(r_norms[-2:]) if len(r_norms) >= 2 else ""
+    if r_tail2 and n_norms[0] == r_tail2:
+        return new[n_pairs[0][0] + 1:]
+    if len(n_norms) >= 2 and "".join(n_norms[:2]) == r_norms[-1]:
+        return new[n_pairs[1][0] + 1:]
+    return new
+
+
+def _is_ghost_standalone(words, buf, thr):
+    """True bila seluruh kata baru hanyalah frasa rawan-halusinasi ('Terimakasih', dll.) di atas audio lemah/singkat."""
+    if not words or not _is_standalone_hallu_tokens(words):
+        return False
+    dur = max(0.0, max(w[1] for w in words) - min(w[0] for w in words))
+    if dur < 0.35:
+        return True
+    s_idx = max(0, int(min(w[0] for w in words) * TARGET_SR))
+    e_idx = min(len(buf), max(s_idx, int(max(w[1] for w in words) * TARGET_SR)))
+    seg = buf[s_idx:e_idx]
+    if len(seg) < FRAME:
+        return True
+    fe = _frame_energy(seg)
+    strong_thr = max(thr * 2.5, 0.025)
+    # Butuh minimal 240 ms suara jelas kuat untuk meloloskan 'Terima kasih' berdiri sendiri
+    return int((fe >= strong_thr * strong_thr).sum()) < 12
 
 
 def seg_conf_ok(seg):
@@ -1510,14 +1743,18 @@ class LiveSession(threading.Thread):
         commit_cut = min(len(self.buf), max(0, int(self.commit_end * TARGET_SR)))
         probe_start = min(len(self.buf), int((self.commit_end + (0.10 if self.committed else 0.0)) * TARGET_SR))
         uncommitted_audio = self.buf[commit_cut:]
-        uncommitted_has_voice = has_voice(self.buf[probe_start:], thr, min_frames=4)
+        probe_audio = self.buf[probe_start:]
+        uncommitted_has_voice = (
+            _array_peak(probe_audio) >= max(0.015, thr * 1.5)
+            and has_voice(probe_audio, thr, min_frames=4)
+        )
         if not self.prev_new and not uncommitted_has_voice:
             if not final:
                 if self.committed and self.commit_end >= 3.0 and len(uncommitted_audio) >= TARGET_SR:
-                    self._trim_to(commit_cut)
+                    self._trim_to(int((self.commit_end + 0.04) * TARGET_SR))
                 else:
                     self._maybe_trim()
-            return  # tidak ada suara baru sesudah kata terkonfirmasi -> cegah halusinasi 'Selamat menikmati' dll
+            return  # tidak ada suara baru sesudah kata terkonfirmasi -> cegah halusinasi 'Terimakasih'/'Selamat menikmati'
 
         if (
             not final
@@ -1527,7 +1764,7 @@ class LiveSession(threading.Thread):
         ):
             # Jeda hening >= 1 detik setelah kalimat terkonfirmasi: potong audio lama agar langkah berikut lebih ringan
             if self.committed and self.commit_end >= 3.0:
-                self._trim_to(commit_cut)
+                self._trim_to(int((self.commit_end + 0.04) * TARGET_SR))
             else:
                 self._maybe_trim()
             return  # 1 detik terakhir hening & tidak ada kata menunggu -> tak perlu decode
@@ -1536,20 +1773,24 @@ class LiveSession(threading.Thread):
         if cfg.get("cadel_mode", True) and cfg.get("perf_profile", "seimbang") != "hemat":
             cfg_beam = max(2, cfg_beam)
         beam = 5 if final else cfg_beam
-        words = self.engine.transcribe_words(self.buf, self._tail(), beam)
+        # Jangan kirim kalimat lama ke initial_prompt (large-v3-turbo sering meng-echo/callback kalimat lama!)
+        words = self.engine.transcribe_words(self.buf, "", beam)
+        uncomm_weak = not has_voice(probe_audio, max(thr * 2.0, 0.02), min_frames=8)
         # Buang halusinasi SEBELUM dan SESUDAH drop_unvoiced_words agar frasa yang terpotong sebagian tidak lolos
-        words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(self.buf, thr * 1.5, min_frames=8))
+        words = strip_hallucination(words, phrases, allow_standalone_drop=uncomm_weak)
         words = drop_unvoiced_words(words, self.buf, thr)
-        words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(self.buf, thr * 1.5, min_frames=8))
+        words = strip_hallucination(words, phrases, allow_standalone_drop=uncomm_weak)
         words = collapse_repeats(words)
-        new = [w for w in words if w[0] > self.commit_end - 0.1]
+        # Filter berdasar titik tengah & akhir kata agar pergeseran timestamp Whisper tidak mengulang kata lama
+        if self.commit_end > 0.0:
+            new = [w for w in words if (0.5 * (w[0] + w[1]) > self.commit_end - 0.04 and w[1] > self.commit_end + 0.04)]
+        else:
+            new = list(words)
         recent = self.committed if self.committed else self._recent_committed
-        if new and recent and new[0][0] - self.commit_end < 0.25:  # tumpang tindih = duplikat; jeda >0.25s = kata ulang asli
-            c, n = len(recent), len(new)
-            for i in range(1, min(c, n, 5) + 1):
-                if [_norm(x[2]) for x in recent[-i:]] == [_norm(x[2]) for x in new[:i]]:
-                    new = new[i:]
-                    break
+        if new and recent and new[0][0] - self.commit_end < 0.65:
+            new = _strip_overlap_prefix(recent, new, max_k=8)
+        if _is_ghost_standalone(new, self.buf, thr):
+            new = []
         if final:
             commit, self.prev_new = new, []
         else:
@@ -1611,14 +1852,14 @@ class LiveSession(threading.Thread):
     def _maybe_trim(self):
         dur = len(self.buf) / TARGET_SR
         if dur > float(self.engine.cfg.get("live_max_buffer", 12)) and self.committed:
-            cut = int(self.commit_end * TARGET_SR)
+            cut = int((self.commit_end + 0.04) * TARGET_SR)
         elif dur > 25:
             if self.prev_new:
                 self._commit(self.prev_new, emit=self._filter_commit(self.prev_new))
                 self.prev_new = []
-                cut = int(self.commit_end * TARGET_SR)
+                cut = int((self.commit_end + 0.04) * TARGET_SR)
             else:
-                cut = max(int(self.commit_end * TARGET_SR), len(self.buf) - 3 * TARGET_SR)
+                cut = max(int((self.commit_end + 0.04) * TARGET_SR), len(self.buf) - 3 * TARGET_SR)
         else:
             return
         self._trim_to(cut)
@@ -2623,10 +2864,8 @@ class DictationEngine:
             self._whisper_loading_done.set()
 
     def _prompt(self, tail=""):
-        # Hindari memasukkan daftar kata panjang ke initial_prompt (rawan diulang Whisper saat hening);
-        # istilah kamus dikirim lewat parameter hotwords, sedangkan prompt cukup tail percakapan asli.
-        if tail and tail.strip():
-            return tail.strip()
+        # Sengaja tidak mengirim kalimat sebelumnya ke initial_prompt: di Whisper large-v3-turbo,
+        # initial_prompt sering memicu echo/callback kata lama saat jeda hening.
         return None
 
     def _hotwords(self):
@@ -2683,11 +2922,17 @@ class DictationEngine:
                     continue
                 s_idx = max(0, int(s.start * TARGET_SR))
                 e_idx = max(s_idx, int(s.end * TARGET_SR))
+                seg_words = [(float(s.start), float(s.end), t) for t in s.text.split()]
+                if _is_standalone_hallu_tokens(seg_words):
+                    if getattr(s, "no_speech_prob", 0.0) > 0.15 or getattr(s, "avg_logprob", 0.0) < -0.50:
+                        continue
+                    if _is_ghost_standalone(seg_words, audio, thr):
+                        continue
                 if _seg_has_voice(audio[s_idx:e_idx], thr):
                     parts.append(s.text.strip())
             text = " ".join(parts).strip()
             words = [(0, 0, t) for t in text.split()]
-            words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(audio, thr * 1.5, min_frames=8))
+            words = strip_hallucination(words, phrases, allow_standalone_drop=not has_voice(audio, max(thr * 2.0, 0.02), min_frames=10))
             words = collapse_repeats(words)
             return " ".join(w[2] for w in words)
 
@@ -2719,11 +2964,24 @@ class DictationEngine:
                 if not seg_conf_ok(s):
                     continue
                 nsp = getattr(s, "no_speech_prob", 0.0)
+                alp = getattr(s, "avg_logprob", 0.0)
+                seg_w = []
+                probs = []
                 for w in (s.words or []):
+                    prob = getattr(w, "probability", 1.0)
                     # Buang kata 'hantu' probabilitas sangat rendah saat Whisper ragu ada suara
-                    if nsp > 0.25 and getattr(w, "probability", 1.0) < 0.08:
+                    if nsp > 0.25 and prob < 0.08:
                         continue
-                    out.append((float(w.start), float(w.end), w.word))
+                    seg_w.append((float(w.start), float(w.end), w.word))
+                    probs.append(prob)
+                if not seg_w:
+                    continue
+                # Tolak segmen 'Terimakasih' / 'Terima kasih' / 'Selamat menikmati' berkeyakinan rendah
+                if _is_standalone_hallu_tokens(seg_w):
+                    avg_p = sum(probs) / len(probs)
+                    if nsp > 0.15 or alp < -0.50 or avg_p < 0.72:
+                        continue
+                out.extend(seg_w)
             return out
 
         return self._run_whisper(fn)
@@ -2828,6 +3086,16 @@ class DictationEngine:
         if persist:
             save_config(self.cfg)
         return c
+
+    def set_appearance(self, dark_mode=None, font_family=None, font_size=None, persist=True):
+        if dark_mode is not None:
+            self.cfg["dark_mode"] = bool(dark_mode)
+        if font_family is not None:
+            self.cfg["ui_font_family"] = _valid_font_family(font_family)
+        if font_size is not None:
+            self.cfg["ui_font_size"] = _clamp_font_size(font_size)
+        if persist:
+            save_config(self.cfg)
 
     def start_mic_monitor(self, dev_cfg=None):
         """Pantau mic real-time lewat VoiceProcessor agar user bisa lihat efek Noise Suppression di Input Level."""
@@ -3519,14 +3787,21 @@ class DictationEngine:
 
         win = tk.Toplevel(self.root)
         win.title("Pengaturan Dikte Pribadi")
-        win.geometry("640x800")
-        win.minsize(560, 480)
+        win.geometry("660x820")
+        win.minsize(580, 500)
         self.settings_win = win
+
+        cur_dark = bool(self.cfg.get("dark_mode", True))
+        cur_font_fam = _valid_font_family(self.cfg.get("ui_font_family", "Segoe UI"))
+        cur_font_sz = _clamp_font_size(self.cfg.get("ui_font_size", 10))
+        cur_accent = _valid_hex_color(self.cfg.get("slider_color"), "#5865F2")
+
+        init_pal, _, _ = apply_ui_theme(win, cur_dark, cur_font_fam, cur_font_sz, cur_accent)
 
         pad = {"padx": 12, "pady": 5}
         outer = ttk.Frame(win)
         outer.pack(fill="both", expand=True)
-        canvas = tk.Canvas(outer, highlightthickness=0)
+        canvas = tk.Canvas(outer, highlightthickness=0, bg=init_pal["bg"], bd=0)
         vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         frm = ttk.Frame(canvas)
         frm_id = canvas.create_window((0, 0), window=frm, anchor="nw")
@@ -3535,6 +3810,10 @@ class DictationEngine:
         canvas.configure(yscrollcommand=vsb.set)
         canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         vsb.pack(side="right", fill="y")
+
+        # Daftar widget tk murni untuk live update font/tema
+        dc_font_targets = []
+        text_widgets = []
 
         def _wheel(e):
             if not canvas.winfo_exists():
@@ -3574,13 +3853,64 @@ class DictationEngine:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
 
-        self.status_label = ttk.Label(frm, text=f"Status: {self.last_status}", wraplength=560)
+        self.status_label = ttk.Label(frm, text=f"Status: {self.last_status}", wraplength=580)
         self.status_label.pack(anchor="w", padx=12, pady=(0, 4))
+
+        # --- Tampilan (Dark Mode + Customisasi Font & Ukuran Huruf) ---
+        app_box = ttk.LabelFrame(frm, text="Tampilan (Dark Mode, Font & Ukuran Huruf)")
+        app_box.pack(fill="x", padx=12, pady=6)
+        app_row = ttk.Frame(app_box, style="Card.TFrame")
+        app_row.pack(fill="x", padx=10, pady=8)
+
+        ttk.Label(app_row, text="Dark Mode:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        dark_tog_bg = init_pal["card"]
+
+        def on_dark_toggle(is_dark):
+            self.set_appearance(dark_mode=is_dark, persist=True)
+            apply_appearance()
+
+        dark_tog = DiscordToggle(
+            app_row, value=cur_dark, accent=cur_accent, bg=dark_tog_bg, on_change=on_dark_toggle,
+        )
+        dark_tog.pack(side="left", padx=(0, 16))
+
+        ttk.Label(app_row, text="Font:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        font_fam_var = tk.StringVar(value=cur_font_fam)
+        font_combo = ttk.Combobox(
+            app_row,
+            textvariable=font_fam_var,
+            values=_available_ui_fonts(cur_font_fam),
+            width=16,
+            state="readonly",
+        )
+        font_combo.pack(side="left", padx=(0, 14))
+
+        ttk.Label(app_row, text="Ukuran:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        font_sz_var = tk.StringVar(value=str(cur_font_sz))
+        size_combo = ttk.Combobox(
+            app_row,
+            textvariable=font_sz_var,
+            values=[str(s) for s in UI_FONT_SIZES],
+            width=4,
+            state="readonly",
+        )
+        size_combo.pack(side="left")
+
+        def on_font_changed(_event=None):
+            self.set_appearance(
+                font_family=font_fam_var.get(),
+                font_size=_clamp_font_size(font_sz_var.get()),
+                persist=True,
+            )
+            apply_appearance()
+
+        font_combo.bind("<<ComboboxSelected>>", on_font_changed)
+        size_combo.bind("<<ComboboxSelected>>", on_font_changed)
 
         # --- Tes Live ---
         tbox = ttk.LabelFrame(frm, text="Tes Live (kata muncul saat kamu bicara, tidak mengetik ke aplikasi lain)")
         tbox.pack(fill="x", padx=12, pady=6)
-        trow = ttk.Frame(tbox)
+        trow = ttk.Frame(tbox, style="Card.TFrame")
         trow.pack(fill="x", padx=8, pady=(6, 2))
         self.test_btn = ttk.Button(
             trow,
@@ -3590,19 +3920,25 @@ class DictationEngine:
         self.test_btn.pack(side="left")
         self.meter = ttk.Progressbar(trow, length=200, maximum=100)
         self.meter.pack(side="left", padx=10)
-        self.meter_label = ttk.Label(trow, text="Suara: -")
+        self.meter_label = ttk.Label(trow, text="Suara: -", style="Card.TLabel")
         self.meter_label.pack(side="left")
-        self.live_box = tk.Text(tbox, height=5, wrap="word", font=("Segoe UI", 11))
-        self.live_box.tag_config("tent", foreground="#888888")
-        self.live_box.pack(fill="x", padx=8, pady=(2, 2))
+        self.live_box = tk.Text(
+            tbox, height=5, wrap="word", font=(cur_font_fam, cur_font_sz + 1),
+            bg=init_pal["input_bg"], fg=init_pal["input_fg"],
+            insertbackground=init_pal["input_fg"], relief="flat", bd=4,
+            highlightthickness=1, highlightbackground=init_pal["border"], highlightcolor=cur_accent,
+        )
+        self.live_box.tag_config("tent", foreground=init_pal["tent"])
+        self.live_box.pack(fill="x", padx=8, pady=(4, 2))
+        text_widgets.append((self.live_box, 1))
         ttk.Label(
             tbox,
             text=(
-                "Hitam = kata sudah pasti (inilah yang diketik). Abu-abu = tebakan sementara. "
+                "Teks utama = kata sudah pasti (inilah yang diketik). Abu-abu = tebakan sementara. "
                 "Kalau profil AI aktif, hasil rapi dari AI muncul di bawah setelah kamu berhenti bicara."
             ),
-            wraplength=560,
-            foreground="#666",
+            wraplength=580,
+            style="CardMuted.TLabel",
         ).pack(anchor="w", padx=8, pady=(0, 6))
         self._render_live()
         self._meter_tick()
@@ -3613,7 +3949,8 @@ class DictationEngine:
         self.mic_label = ttk.Label(
             mic_box,
             text=f"Mic terdeteksi (default Windows): {default_mic_label()}",
-            wraplength=560,
+            wraplength=580,
+            style="Card.TLabel",
         )
         self.mic_label.pack(anchor="w", padx=8, pady=(6, 2))
 
@@ -3875,9 +4212,11 @@ class DictationEngine:
                 self.discord_slider.set_color(c)
             if self.discord_sens_slider and self.discord_sens_slider.winfo_exists():
                 self.discord_sens_slider.set_color(c)
+            dark_tog.set_color(c)
             refresh_ns_buttons(self._ns_mode, c)
             slider_dot.config(bg=c)
             refresh_swatches(c)
+            apply_appearance()
 
         for hx, _name in DISCORD_COLOR_PRESETS:
             sw = tk.Canvas(col_row, width=20, height=20, bg=dc_bg, highlightthickness=0, bd=0, cursor="hand2")
@@ -3946,7 +4285,7 @@ class DictationEngine:
 
         refresh_swatches(cur_slider_col)
 
-        test_result = ttk.Label(mic_box, text="", wraplength=560)
+        test_result = ttk.Label(mic_box, text="", wraplength=580, style="CardMuted.TLabel")
 
         def on_mic_selected(event=None):  # langsung diterapkan, tidak menunggu tombol Simpan
             was_mon = self._mon_active
@@ -3978,7 +4317,7 @@ class DictationEngine:
             else:
                 test_result.config(text="Tidak bisa memantau mic (sedang merekam / mic gagal dibuka).")
 
-        btns = ttk.Frame(mic_box)
+        btns = ttk.Frame(mic_box, style="Card.TFrame")
         btns.pack(fill="x", padx=8, pady=4)
         ttk.Button(btns, text="Segarkan", command=do_refresh).pack(side="left")
         test_mic_btn = ttk.Button(btns, text="Tes Mic (2 detik)")
@@ -4026,7 +4365,7 @@ class DictationEngine:
         row1 = ttk.Frame(frm)
         row1.pack(fill="x", **pad)
         ttk.Label(row1, text="Hotkey (1 tombol):").pack(side="left")
-        hk_label = ttk.Label(row1, text=hotkey_spec(self.cfg)[1], font=("Segoe UI", 10, "bold"), width=14)
+        hk_label = ttk.Label(row1, text=hotkey_spec(self.cfg)[1], font=(cur_font_fam, cur_font_sz, "bold"), width=14)
         hk_label.pack(side="left", padx=(6, 4))
         hk_btn = ttk.Button(row1, text="Ubah...")
         hk_btn.pack(side="left", padx=(0, 18))
@@ -4053,7 +4392,7 @@ class DictationEngine:
             state="readonly",
         ).pack(side="left", padx=6)
 
-        hk_note = ttk.Label(frm, text="", foreground="#666", wraplength=560)
+        hk_note = ttk.Label(frm, text="", style="Muted.TLabel", wraplength=580)
         hk_note.pack(anchor="w", padx=12)
         sup_var = tk.BooleanVar(value=self.cfg.get("suppress_hotkey", True))
         ttk.Checkbutton(
@@ -4081,7 +4420,7 @@ class DictationEngine:
         ttk.Label(
             out_row,
             text="type = ketik ke kursor | clipboard = hanya salin, nol tombol dikirim",
-            foreground="#666",
+            style="Muted.TLabel",
         ).pack(side="left")
         meth_row = ttk.Frame(frm)
         meth_row.pack(fill="x", padx=12, pady=2)
@@ -4097,14 +4436,14 @@ class DictationEngine:
         ttk.Label(
             meth_row,
             text="auto = browser pakai paste (aman dari shortcut YouTube), lainnya ketik",
-            foreground="#666",
+            style="Muted.TLabel",
         ).pack(side="left")
         blk_row = ttk.Frame(frm)
         blk_row.pack(fill="x", padx=12, pady=2)
         ttk.Label(blk_row, text="Jangan ketik di aplikasi:").pack(side="left")
         blk_var = tk.StringVar(value=", ".join(self.cfg.get("blocked_apps", [])))
         ttk.Entry(blk_row, textvariable=blk_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Label(blk_row, text="mis. game.exe, obs64.exe", foreground="#666").pack(side="left")
+        ttk.Label(blk_row, text="mis. game.exe, obs64.exe", style="Muted.TLabel").pack(side="left")
         inj_var = tk.BooleanVar(value=self.cfg.get("ignore_injected_hotkey", True))
         ttk.Checkbutton(
             frm,
@@ -4136,7 +4475,7 @@ class DictationEngine:
             state="readonly",
         )
         perf_combo.pack(side="left", padx=6)
-        ttk.Label(perf_row, text="hemat = paling ringan | akurat = paling berat", foreground="#666").pack(side="left")
+        ttk.Label(perf_row, text="hemat = paling ringan | akurat = paling berat", style="Muted.TLabel").pack(side="left")
         idle_row = ttk.Frame(frm)
         idle_row.pack(fill="x", padx=12, pady=2)
         ttk.Label(idle_row, text="Bebaskan VRAM setelah idle (menit, 0 = tidak):").pack(side="left")
@@ -4184,14 +4523,74 @@ class DictationEngine:
         m9_var = gguf_row("File Model 9B (.gguf):", "9B")
 
         ttk.Label(frm, text="Kamus Koreksi / Cadel (kata salah = kata benar, 1 per baris):").pack(anchor="w", padx=12)
-        kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+        kamus_box = scrolledtext.ScrolledText(
+            frm, height=3, wrap="word", font=(cur_font_fam, cur_font_sz),
+            bg=init_pal["input_bg"], fg=init_pal["input_fg"],
+            insertbackground=init_pal["input_fg"], relief="flat", bd=4,
+            highlightthickness=1, highlightbackground=init_pal["border"], highlightcolor=cur_accent,
+        )
         kamus_box.pack(fill="x", padx=12, pady=(2, 6))
         kamus_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
+        text_widgets.append((kamus_box, 0))
 
         ttk.Label(frm, text="System Prompt untuk AI (cadel, gaya nulis, anti-penolakan):").pack(anchor="w", padx=12)
-        prompt_box = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+        prompt_box = scrolledtext.ScrolledText(
+            frm, height=3, wrap="word", font=(cur_font_fam, cur_font_sz),
+            bg=init_pal["input_bg"], fg=init_pal["input_fg"],
+            insertbackground=init_pal["input_fg"], relief="flat", bd=4,
+            highlightthickness=1, highlightbackground=init_pal["border"], highlightcolor=cur_accent,
+        )
         prompt_box.pack(fill="x", padx=12, pady=(2, 6))
         prompt_box.insert("1.0", self.cfg.get("system_prompt", ""))
+        text_widgets.append((prompt_box, 0))
+
+        dc_font_meta = {}
+
+        def _update_dc_fonts(widget, fam, sz):
+            for child in widget.winfo_children():
+                if isinstance(child, (tk.Label, tk.Button)):
+                    try:
+                        if child not in dc_font_meta:
+                            cur_f = tkfont.Font(font=child.cget("font"))
+                            weight = cur_f.actual("weight")
+                            base_sz = abs(cur_f.actual("size"))
+                            delta = 0 if base_sz >= 10 else (-1 if base_sz == 9 else -2)
+                            dc_font_meta[child] = (delta, weight)
+                        delta, weight = dc_font_meta[child]
+                        new_sz = max(7, sz + delta)
+                        child.config(font=(fam, new_sz, "bold") if weight == "bold" else (fam, new_sz))
+                    except Exception:
+                        pass
+                _update_dc_fonts(child, fam, sz)
+
+        def apply_appearance():
+            if not win.winfo_exists():
+                return
+            dark = bool(self.cfg.get("dark_mode", True))
+            fam = _valid_font_family(self.cfg.get("ui_font_family", "Segoe UI"))
+            sz = _clamp_font_size(self.cfg.get("ui_font_size", 10))
+            acc = _valid_hex_color(self.cfg.get("slider_color"), "#5865F2")
+            pal, fam, sz = apply_ui_theme(win, dark, fam, sz, acc)
+            canvas.configure(bg=pal["bg"])
+            dark_tog.configure(bg=pal["card"])
+            dark_tog._redraw()
+            hk_label.config(font=(fam, sz, "bold"))
+            for tw, sz_off in text_widgets:
+                if tw.winfo_exists():
+                    tw.configure(
+                        bg=pal["input_bg"],
+                        fg=pal["input_fg"],
+                        insertbackground=pal["input_fg"],
+                        highlightbackground=pal["border"],
+                        highlightcolor=acc,
+                        font=(fam, max(8, sz + sz_off)),
+                    )
+            if self.live_box and self.live_box.winfo_exists():
+                self.live_box.tag_config("tent", foreground=pal["tent"])
+            if dc_card.winfo_exists():
+                _update_dc_fonts(dc_card, fam, sz)
+
+        apply_appearance()
 
         def on_save():
             kamus = {}
