@@ -10,6 +10,7 @@ if sys.stderr is None:
 
 import atexit
 import ctypes
+import difflib
 import faulthandler
 import gc
 import json
@@ -365,6 +366,7 @@ DEFAULT_CONFIG = {
     "auto_gain": False,  # Automatic Gain Control (AGC): ratakan volume suara pelan/keras
     "slider_color": "#5865F2",  # warna custom slider (default Discord Blurple)
     "level_color": "#23A55A",  # warna custom bar Input Level (default hijau Discord)
+    "dark_mode": True,  # tema gelap (Dark Mode) untuk jendela Pengaturan
     "normalize_audio": True,
     "restore_clipboard": True,
     "live_mode": True,  # teks muncul SAAT bicara (tanpa LLM). False = tempel sekali setelah selesai (+LLM)
@@ -511,6 +513,319 @@ def _apply_gain(audio, gain):
     return np.clip(audio * np.float32(gain), -1.0, 1.0)
 
 
+UI_THEMES = {
+    "dark": {
+        "bg": "#1E1F22",
+        "card": "#2B2D31",
+        "fg": "#F2F3F5",
+        "muted": "#B5BAC1",
+        "input_bg": "#111214",
+        "input_fg": "#F2F3F5",
+        "btn_bg": "#383A40",
+        "btn_active": "#4E5058",
+        "border": "#3F4147",
+        "trough": "#1A1B1E",
+        "tent": "#949BA4",
+        "ok": "#23A55A",
+        "near": "#F0B232",
+        "miss": "#ED4245",
+    },
+    "light": {
+        "bg": "#F3F4F6",
+        "card": "#FFFFFF",
+        "fg": "#111827",
+        "muted": "#4B5563",
+        "input_bg": "#FFFFFF",
+        "input_fg": "#111827",
+        "btn_bg": "#E5E7EB",
+        "btn_active": "#D1D5DB",
+        "border": "#D1D5DB",
+        "trough": "#E5E7EB",
+        "tent": "#6B7280",
+        "ok": "#15803D",
+        "near": "#B45309",
+        "miss": "#DC2626",
+    },
+}
+
+
+def _set_win_dark_titlebar(win, dark):
+    """Ubah bilah judul Windows 10/11 mengikuti Dark Mode secara aman."""
+    if os.name != "nt":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.WinDLL("dwmapi")
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
+            res = dwm.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), ctypes.c_uint(attr), ctypes.byref(val), ctypes.sizeof(val)
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+def apply_ui_theme(win, dark, accent="#5865F2"):
+    """Terapkan Dark/Light Mode secara konsisten ke seluruh widget ttk & popup Combobox."""
+    pal = UI_THEMES["dark" if dark else "light"]
+    acc = _valid_hex_color(accent, "#5865F2")
+    base_font = ("Segoe UI", 10)
+    bold_font = ("Segoe UI", 10, "bold")
+    small_font = ("Segoe UI", 9)
+
+    win.configure(bg=pal["bg"])
+    style = ttk.Style(win)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    style.configure(".", background=pal["bg"], foreground=pal["fg"], font=base_font, bordercolor=pal["border"])
+    style.configure("TFrame", background=pal["bg"])
+    style.configure("Card.TFrame", background=pal["card"])
+    style.configure("TLabelframe", background=pal["card"], bordercolor=pal["border"], relief="solid")
+    style.configure("TLabelframe.Label", background=pal["card"], foreground=pal["fg"], font=bold_font)
+    style.configure("TLabel", background=pal["bg"], foreground=pal["fg"], font=base_font)
+    style.configure("Card.TLabel", background=pal["card"], foreground=pal["fg"], font=base_font)
+    style.configure("Muted.TLabel", background=pal["bg"], foreground=pal["muted"], font=small_font)
+    style.configure("CardMuted.TLabel", background=pal["card"], foreground=pal["muted"], font=small_font)
+
+    style.configure(
+        "TButton",
+        background=pal["btn_bg"],
+        foreground=pal["fg"],
+        bordercolor=pal["border"],
+        font=base_font,
+        padding=(8, 3),
+    )
+    style.map(
+        "TButton",
+        background=[("active", pal["btn_active"]), ("disabled", pal["trough"])],
+        foreground=[("disabled", pal["muted"])],
+    )
+    for cname, cbg in (("TCheckbutton", pal["bg"]), ("Card.TCheckbutton", pal["card"])):
+        style.configure(
+            cname,
+            background=cbg,
+            foreground=pal["fg"],
+            font=base_font,
+            indicatorcolor=pal["input_bg"],
+            indicatormargin=2,
+        )
+        style.map(
+            cname,
+            background=[("active", cbg)],
+            indicatorcolor=[("selected", acc), ("!selected", pal["input_bg"])],
+        )
+    style.configure(
+        "TEntry",
+        fieldbackground=pal["input_bg"],
+        foreground=pal["input_fg"],
+        insertcolor=pal["input_fg"],
+        bordercolor=pal["border"],
+        font=base_font,
+    )
+    style.configure(
+        "TCombobox",
+        fieldbackground=pal["input_bg"],
+        background=pal["btn_bg"],
+        foreground=pal["input_fg"],
+        arrowcolor=pal["fg"],
+        bordercolor=pal["border"],
+        selectbackground=acc,
+        selectforeground="#FFFFFF",
+        font=base_font,
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", pal["input_bg"]), ("disabled", pal["trough"])],
+        foreground=[("readonly", pal["input_fg"]), ("disabled", pal["muted"])],
+        background=[("active", pal["btn_active"])],
+    )
+    style.configure(
+        "TSpinbox",
+        fieldbackground=pal["input_bg"],
+        background=pal["btn_bg"],
+        foreground=pal["input_fg"],
+        arrowcolor=pal["fg"],
+        bordercolor=pal["border"],
+        font=base_font,
+    )
+    style.configure(
+        "Vertical.TScrollbar",
+        background=pal["btn_bg"],
+        troughcolor=pal["trough"],
+        bordercolor=pal["border"],
+        arrowcolor=pal["fg"],
+    )
+    style.configure("TProgressbar", troughcolor=pal["trough"], background=acc, bordercolor=pal["border"])
+
+    try:
+        win.option_add("*TCombobox*Listbox.background", pal["input_bg"])
+        win.option_add("*TCombobox*Listbox.foreground", pal["input_fg"])
+        win.option_add("*TCombobox*Listbox.selectBackground", acc)
+        win.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        win.option_add("*TCombobox*Listbox.font", base_font)
+    except Exception:
+        pass
+    _set_win_dark_titlebar(win, dark)
+    return pal
+
+
+# ---------------- Cek Artikulasi & Kejernihan Mic ----------------
+
+ARTICULATION_PROMPTS = (
+    ("Standar & Kejernihan Mic", "Halo, saya sedang menguji kejernihan mikrofon dan artikulasi suara hari ini."),
+    ("Latihan Cadel (R / L / S / C)", "Rara lari pagi ke rumah baru lalu membeli roti segar di pasar."),
+    ("Ejaan Huruf (A B C)", "Ejaan huruf A B C D E F G dan H I J K L M N."),
+    ("Karakter Game 2026", "Saya mau gacha Mavuika, Neuvillette, Cartethyia, dan Castorice di banner terbaru."),
+    ("Kalimat Cepat & Konsonan", "Tolong kirim laporan proyek komputer sekarang, jangan sampai terlambat."),
+)
+
+
+def analyze_audio_clarity(audio_clean, raw_peak=None, sr=TARGET_SR):
+    """Analisis kejernihan mic: Peak, RMS, estimasi SNR (dB), ketajaman konsonan (>1.2 kHz), & saran praktis."""
+    if audio_clean is None or len(audio_clean) < FRAME:
+        return {
+            "peak": 0.0,
+            "rms": 0.0,
+            "snr_db": 0.0,
+            "clarity_ratio": 0.0,
+            "level_note": "Sunyi — tidak ada audio tertangkap",
+            "tips": ["Pastikan mic benar, tidak dimute, dan izin mikrofon Windows aktif."],
+        }
+    pk = float(_array_peak(audio_clean))
+    fe = _frame_energy(audio_clean)
+    frm_rms = np.sqrt(np.maximum(fe, 0.0)) if len(fe) else np.zeros(1, dtype="float32")
+    active = frm_rms[frm_rms >= 0.015]
+    speech_rms = float(np.median(active)) if len(active) else float(np.sqrt(np.mean(audio_clean * audio_clean)))
+    noise_rms = float(np.percentile(frm_rms, 15)) if len(frm_rms) >= 5 else 0.001
+    snr_db = 20.0 * float(np.log10(max(speech_rms, 1e-4) / max(noise_rms, 1e-4))) if len(active) else 0.0
+
+    # Ketajaman konsonan: proporsi energi spektral > 1.2 kHz pada frame bersuara
+    clarity_ratio = 0.0
+    if len(active) >= 2:
+        voiced_idx = np.where(frm_rms >= 0.015)[0]
+        chunks = [audio_clean[i * FRAME:(i + 1) * FRAME] for i in voiced_idx[:120]]
+        voiced = np.concatenate(chunks)
+        n_fft = 512
+        if len(voiced) >= n_fft:
+            n_win = min(64, len(voiced) // n_fft)
+            mat = voiced[: n_win * n_fft].reshape(n_win, n_fft)
+            spec = np.abs(np.fft.rfft(mat * _STFT_WIN, axis=1)) ** 2
+            # 1200 Hz pada 16 kHz / 512 FFT = bin ~38; batas atas suara = bin ~220 (~6.8 kHz)
+            low_e = float(spec[:, 3:38].sum())
+            high_e = float(spec[:, 38:220].sum())
+            tot = low_e + high_e
+            if tot > 1e-10:
+                clarity_ratio = high_e / tot
+
+    tips = []
+    if pk < 0.015:
+        level_note = "Terlalu pelan / sunyi"
+        tips.append("Suara sangat pelan — naikkan Input Volume, dekatkan mic, atau aktifkan AGC.")
+    elif (raw_peak is not None and raw_peak >= 0.96) or pk >= 0.95:
+        level_note = "Terlalu keras (rawan pecah/clipping)"
+        tips.append("Level mendekati puncak (clipping) — turunkan Input Volume agar artikulasi lebih bersih.")
+    elif pk < 0.12:
+        level_note = "Agak pelan"
+        tips.append("Naikkan sedikit Input Volume (atau posisikan mic 10–15 cm dari mulut).")
+    else:
+        level_note = "Ideal"
+
+    if len(active) >= 4 and clarity_ratio < 0.08:
+        tips.append("Konsonan terdengar agak teredam — coba Noise Suppression 'Standar'/'Off' (terutama jika pakai NVIDIA Broadcast).")
+    if len(active) >= 4 and snr_db < 10.0 and noise_rms > 0.008:
+        tips.append("Noise latar masih terasa — coba aktifkan Noise Suppression 'Standar' atau 'Kuat'.")
+    if not tips:
+        tips.append("Kualitas sinyal mic sangat baik & jernih!")
+
+    return {
+        "peak": pk,
+        "rms": speech_rms,
+        "snr_db": min(60.0, max(0.0, snr_db)),
+        "clarity_ratio": clarity_ratio,
+        "level_note": level_note,
+        "tips": tips,
+    }
+
+
+def evaluate_articulation(target_text, heard_text, duration_s=0.0, audio_clean=None, raw_peak=None):
+    """Bandingkan teks target vs hasil dengar Whisper: kembalikan skor (0-100), diff kata, WPM, & diagnostik mic."""
+    t_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", target_text or "") if w]
+    h_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", heard_text or "") if w]
+    t_norm = [_norm(w) for w in t_raw]
+    h_norm = [_norm(w) for w in h_raw]
+
+    audio_info = analyze_audio_clarity(audio_clean, raw_peak=raw_peak)
+    if not t_raw:
+        return {
+            "score": 0,
+            "verdict": "Target kosong",
+            "tag": "miss",
+            "items": [],
+            "heard": heard_text or "",
+            "wpm": 0,
+            "audio": audio_info,
+        }
+
+    sm = difflib.SequenceMatcher(None, t_norm, h_norm)
+    items = []  # list of (target_word, status: 'ok'|'near'|'miss', heard_word_or_None)
+    earned = 0.0
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            for k in range(i1, i2):
+                items.append((t_raw[k], "ok", h_raw[j1 + (k - i1)]))
+                earned += 1.0
+        elif op == "replace":
+            span_t = list(range(i1, i2))
+            span_h = list(range(j1, j2))
+            for idx_pos, ti in enumerate(span_t):
+                if idx_pos < len(span_h):
+                    hi = span_h[idx_pos]
+                    sim = difflib.SequenceMatcher(None, t_norm[ti], h_norm[hi]).ratio()
+                    if sim >= 0.65:
+                        items.append((t_raw[ti], "near", h_raw[hi]))
+                        earned += 0.65 * sim
+                    else:
+                        items.append((t_raw[ti], "miss", h_raw[hi]))
+                else:
+                    items.append((t_raw[ti], "miss", None))
+        elif op == "delete":
+            for k in range(i1, i2):
+                items.append((t_raw[k], "miss", None))
+        # 'insert' (kata ekstra di luar target) hanya memberi penalti kecil di skor akhir
+    extra_words = max(0, len(h_raw) - len(t_raw))
+    raw_score = (earned / len(t_raw)) - min(0.15, extra_words * 0.03)
+    score = int(round(max(0.0, min(1.0, raw_score)) * 100)) if h_raw else 0
+
+    if not h_raw:
+        verdict, tag = "Tidak ada ucapan dikenali", "miss"
+    elif score >= 90:
+        verdict, tag = "Sangat Jelas!", "ok"
+    elif score >= 75:
+        verdict, tag = "Cukup Jelas", "near"
+    else:
+        verdict, tag = "Perlu Penyesuaian Mic / Pelafalan", "miss"
+
+    wpm = int(round((len(h_raw) / max(0.5, float(duration_s))) * 60.0)) if h_raw and duration_s > 0.3 else 0
+    if wpm > 185:
+        audio_info["tips"].append(f"Tempo bicara cukup cepat ({wpm} kata/menit) — coba sedikit lebih santai untuk konsonan R/L.")
+
+    return {
+        "score": score,
+        "verdict": verdict,
+        "tag": tag,
+        "items": items,
+        "heard": (heard_text or "").strip(),
+        "wpm": wpm,
+        "audio": audio_info,
+    }
+
+
 def load_config():
     if not os.path.exists(CONFIG_PATH):
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -552,6 +867,7 @@ def load_config():
         merged["custom_game_terms"] = str(merged.get("custom_game_terms") or "")
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
+        merged["dark_mode"] = bool(merged.get("dark_mode", True))
         merged["live_interval"] = _clamp_float(merged.get("live_interval", 0.8), 0.25, 5.0, 0.8)
         merged["live_max_duty"] = _clamp_float(merged.get("live_max_duty", 0.5), 0.1, 0.95, 0.5)
         merged["live_beam"] = _clamp_int(merged.get("live_beam", 2), 1, 8, 2)
@@ -1619,6 +1935,7 @@ class LiveSession(threading.Thread):
         self.total_samples = 0
         self.trim_idx = 0  # panjang all_text saat buffer terakhir dipotong
         self._buf_has_voice = False
+        self._prev_new_silent_checks = 0
 
     def _sync_dsp(self):
         eng = self.engine
@@ -1716,8 +2033,11 @@ class LiveSession(threading.Thread):
                 self._buf_has_voice = True
             else:
                 if final and self.prev_new:
-                    self._commit(self.prev_new, emit=self._filter_commit(self.prev_new))
+                    cleaned = _strip_trailing_ghost_hallu(self.prev_new, self.buf, thr)
+                    if cleaned:
+                        self._commit(cleaned, emit=self._filter_commit(cleaned))
                     self.prev_new = []
+                    self._prev_new_silent_checks = 0
                     self.engine.on_live_partial("", self.test_only)
                     return
                 # Jangan biarkan buffer tumbuh tanpa batas saat user hening lama
@@ -1736,19 +2056,27 @@ class LiveSession(threading.Thread):
             and has_voice(probe_audio, thr, min_frames=4)
         )
         # JANGAN pernah mem-bypass LocalAgreement-2!
-        # Bila tebakan sementara (prev_new) gagal disepakati 2x setelah hening >= 1.6 dtk, BUANG (bukan diketik!)
+        # Pastikan prev_new minimal mendapat 1x putaran konfirmasi Whisper dulu (cegah kata asli hilang bila GPU sempat lambat);
+        # bila setelah >= 1x putaran silent tetap gagal disepakati & hening >= 1.6 dtk, BUANG (bukan diketik!)
         if not final and self.prev_new:
             last_w_end = max(w[1] for w in self.prev_new)
             tail_start = min(len(self.buf), int((last_w_end + 0.15) * TARGET_SR))
             tail_after = self.buf[tail_start:]
             if len(tail_after) >= int(1.6 * TARGET_SR) and float(_frame_energy(tail_after).max(initial=0.0)) < thr * thr:
-                self.commit_end = max(self.commit_end, last_w_end)
-                self.prev_new = []
-                self.engine.on_live_partial("", self.test_only)
-                keep_tail = int(0.3 * TARGET_SR)
-                cut = max(min(len(self.buf), int((self.commit_end + 0.02) * TARGET_SR)), len(self.buf) - keep_tail)
-                self._trim_to(cut)
-                return
+                if self._prev_new_silent_checks >= 1:
+                    self.commit_end = max(self.commit_end, last_w_end)
+                    self.prev_new = []
+                    self._prev_new_silent_checks = 0
+                    self.engine.on_live_partial("", self.test_only)
+                    keep_tail = int(0.3 * TARGET_SR)
+                    cut = max(min(len(self.buf), int((self.commit_end + 0.02) * TARGET_SR)), len(self.buf) - keep_tail)
+                    self._trim_to(cut)
+                    return
+                self._prev_new_silent_checks += 1
+            else:
+                self._prev_new_silent_checks = 0
+        else:
+            self._prev_new_silent_checks = 0
 
         if not self.prev_new and not uncommitted_has_voice:
             if not final:
@@ -2333,6 +2661,15 @@ class DictationEngine:
         self._mon_active = False
         self._mon_rms = 0.0
         self._mon_btn = None
+        self._art_stream = None
+        self._art_active = False
+        self._art_chunks = []
+        self._art_rate = TARGET_SR
+        self._art_t0 = 0.0
+        self._art_rms = 0.0
+        self._art_raw_peak = 0.0
+        self._art_auto_timer = None
+        self._apply_theme_cb = None
         self.live_confirmed = ""
         self.live_tentative = ""
         self.last_status = "Memuat model..."
@@ -3066,12 +3403,26 @@ class DictationEngine:
         self._refresh_tray_menu()
 
     def set_input_device(self, dev):
+        was_mon = self._mon_active
+        if was_mon:
+            self.stop_mic_monitor()
         self.cfg["input_device"] = {"name": dev["name"], "hostapi": dev["hostapi"]} if dev else None
         self._mic_name_cache = dev["name"] if dev else None
         save_config(self.cfg)
         write_log(f"Mic dipilih: {dev['label'] if dev else 'default Windows'}")
+        if was_mon and self.start_mic_monitor():
+            self.ui(
+                lambda: (
+                    self._mon_active
+                    and self._mon_btn is not None
+                    and self._mon_btn.winfo_exists()
+                    and self._mon_btn.config(text="Stop Cek Mic")
+                )
+            )
         if not self.session:
             self._set_tray_status(self._ready_text())
+        else:
+            self._refresh_tray_menu()
 
     def set_input_volume(self, vol_pct, persist=True):
         vol = _clamp_volume(vol_pct)
@@ -3125,6 +3476,111 @@ class DictationEngine:
         if persist:
             save_config(self.cfg)
         return c
+
+    def set_dark_mode(self, on, persist=True):
+        flag = bool(on)
+        self.cfg["dark_mode"] = flag
+        if persist:
+            save_config(self.cfg)
+        self._refresh_tray_menu()
+        cb = getattr(self, "_apply_theme_cb", None)
+        if cb is not None and self.settings_win is not None:
+            self.ui(cb)
+        return flag
+
+    def start_articulation_rec(self, dev_cfg=None):
+        """Mulai rekam pendek untuk Cek Artikulasi & Kejernihan Mic lewat pipeline DSP yang sama dengan dikte asli."""
+        if self.recording or self._art_active:
+            return False, "Sedang merekam — hentikan rekaman terlebih dahulu."
+        if self.whisper is None and not self._sleeping:
+            return False, "Whisper masih memuat, tunggu sebentar."
+        self.stop_mic_monitor()
+        if not self._audio_lock.acquire(blocking=False):
+            return False, "Mikrofon sedang dipakai proses lain."
+        try:
+            if self.recording or self._art_active:
+                return False, "Sedang merekam."
+            idx = resolve_input_device(dev_cfg if dev_cfg is not None else self.cfg.get("input_device"))
+            dsp = VoiceProcessor.from_cfg(self.cfg)
+            res_holder = {"res": None}
+            self._art_chunks = []
+            self._art_rms = 0.0
+            self._art_raw_peak = 0.0
+
+            def _art_cb(d, _f, _t, _s):
+                res = res_holder["res"]
+                if res is None:
+                    return
+                self._art_chunks.append(d.copy())
+                try:
+                    p_raw = _array_peak(d)
+                    if p_raw > self._art_raw_peak:
+                        self._art_raw_peak = p_raw
+                    mono = d.mean(axis=1) if d.ndim > 1 else d
+                    mono = mono if mono.dtype == np.float32 else mono.astype("float32")
+                    mono16 = res.push(mono)
+                    if len(mono16):
+                        dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
+                        clean = dsp.process(mono16)
+                        if len(clean):
+                            rms = float(np.sqrt(np.dot(clean, clean) / len(clean)))
+                            if rms > self._art_rms:
+                                self._art_rms = rms
+                except Exception:
+                    pass
+
+            stream, rate, _ch, name = open_input_stream(idx, _art_cb)
+            res_holder["res"] = Resampler(rate)
+            self._art_stream = stream
+            self._art_rate = rate
+            self._art_t0 = time.time()
+            self._art_active = True
+            return True, name
+        except Exception as e:
+            write_log(f"Gagal mulai Cek Artikulasi: {e}")
+            return False, f"Gagal membuka mic: {e}"
+        finally:
+            self._audio_lock.release()
+
+    def stop_articulation_rec(self):
+        """Hentikan rekaman Cek Artikulasi tanpa menilai (mis. saat jendela ditutup atau rekaman utama dimulai)."""
+        with self._audio_lock:
+            st, self._art_stream = self._art_stream, None
+            self._art_active = False
+            self._art_rms = 0.0
+            chunks, self._art_chunks = self._art_chunks, []
+            rate = self._art_rate
+            raw_peak = self._art_raw_peak
+            dur = max(0.0, time.time() - self._art_t0) if self._art_t0 else 0.0
+            if st is not None:
+                try:
+                    st.stop()
+                    st.close()
+                except Exception:
+                    pass
+        return chunks, rate, raw_peak, dur
+
+    def stop_and_eval_articulation(self, target_text):
+        """Hentikan rekaman Cek Artikulasi, proses lewat DSP + Whisper + Koreksi, lalu kembalikan hasil penilaian."""
+        chunks, rate, raw_peak, dur = self.stop_articulation_rec()
+        if not chunks:
+            return evaluate_articulation(target_text, "", duration_s=dur, audio_clean=None, raw_peak=0.0)
+        self._begin_busy()
+        try:
+            audio = VoiceProcessor.from_cfg(self.cfg).process_all(to_mono_16k(chunks, rate))
+            del chunks
+            actual_dur = len(audio) / TARGET_SR if len(audio) else dur
+            thr = float(self.cfg.get("min_voice_rms", 0.01))
+            heard = ""
+            if len(audio) >= int(0.25 * TARGET_SR) and has_voice(audio, thr, min_frames=3):
+                raw = self._transcribe(audio, vad=True)
+                if not raw:
+                    raw = self._transcribe(audio, vad=True, soft_vad=True)
+                heard = self._clean_text(raw) if raw else ""
+            return evaluate_articulation(target_text, heard, duration_s=actual_dur, audio_clean=audio, raw_peak=raw_peak)
+        finally:
+            self._end_busy()
+            self._touch()
 
     def start_mic_monitor(self, dev_cfg=None):
         """Pantau mic real-time lewat VoiceProcessor agar user bisa lihat efek Noise Suppression di Input Level."""
@@ -3195,6 +3651,7 @@ class DictationEngine:
         if self.recording:
             return
         self.stop_mic_monitor()
+        self.stop_articulation_rec()
         if not self._audio_lock.acquire(blocking=False):
             return
         try:
@@ -3215,6 +3672,7 @@ class DictationEngine:
         if self.recording:
             return None
         self.stop_mic_monitor()
+        self.stop_articulation_rec()
         if not self._audio_lock.acquire(blocking=False):
             return None
         self._test_mic_active = True
@@ -3293,6 +3751,10 @@ class DictationEngine:
                     self._do_stop() if self.session else self._do_start(False)
                 elif cmd[0] == "toggle_test":
                     self._do_stop() if self.session else self._do_start(True)
+                elif cmd[0] == "restart_test":
+                    if self.session and self.session.test_only:
+                        self._do_stop()
+                        self._do_start(True)
             except Exception:
                 write_log("Controller error: " + traceback.format_exc())
                 self.session = None
@@ -3309,6 +3771,7 @@ class DictationEngine:
             self._notify("Whisper belum siap, tunggu sebentar.")
             return
         self.stop_mic_monitor()
+        self.stop_articulation_rec()
         audio = AudioIn()
         try:
             with self._audio_lock:
@@ -3777,6 +4240,11 @@ class DictationEngine:
                 lambda icon, item: self.set_game_glossary(not self.cfg.get("game_glossary_enabled", True)),
                 checked=lambda item: self.cfg.get("game_glossary_enabled", True),
             ),
+            pystray.MenuItem(
+                "Mode Gelap (Dark Mode)",
+                lambda icon, item: self.set_dark_mode(not self.cfg.get("dark_mode", True)),
+                checked=lambda item: self.cfg.get("dark_mode", True),
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Mikrofon", pystray.Menu(mic_items)),
             pystray.MenuItem(
@@ -3822,6 +4290,9 @@ class DictationEngine:
         elif self._test_mic_active:
             rms_lvl, self._test_mic_rms = self._test_mic_rms, 0.0
             active = True
+        elif self._art_active:
+            rms_lvl, self._art_rms = self._art_rms, 0.0
+            active = True
         elif self._mon_active:
             rms_lvl, self._mon_rms = self._mon_rms, 0.0
             active = True
@@ -3852,14 +4323,19 @@ class DictationEngine:
 
         win = tk.Toplevel(self.root)
         win.title("Pengaturan Dikte Pribadi")
-        win.geometry("640x800")
-        win.minsize(560, 480)
+        win.geometry("680x820")
+        win.minsize(580, 500)
         self.settings_win = win
+
+        init_dark = bool(self.cfg.get("dark_mode", True))
+        init_acc = _valid_hex_color(self.cfg.get("slider_color"), "#5865F2")
+        init_pal = apply_ui_theme(win, init_dark, init_acc)
+        text_widgets = []  # (tk.Text, font_size)
 
         pad = {"padx": 12, "pady": 5}
         outer = ttk.Frame(win)
         outer.pack(fill="both", expand=True)
-        canvas = tk.Canvas(outer, highlightthickness=0)
+        canvas = tk.Canvas(outer, highlightthickness=0, bg=init_pal["bg"])
         vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         frm = ttk.Frame(canvas)
         frm_id = canvas.create_window((0, 0), window=frm, anchor="nw")
@@ -3889,6 +4365,8 @@ class DictationEngine:
         def cleanup_win():
             self.cancel_hotkey_capture()
             self.stop_mic_monitor()
+            self.stop_articulation_rec()
+            self._apply_theme_cb = None
             try:
                 win.unbind_all("<MouseWheel>")
             except Exception:
@@ -3913,13 +4391,27 @@ class DictationEngine:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
 
-        self.status_label = ttk.Label(frm, text=f"Status: {self.last_status}", wraplength=560)
-        self.status_label.pack(anchor="w", padx=12, pady=(0, 4))
+        # --- Baris Header: Status + Dark Mode Toggle (live) ---
+        hdr_row = ttk.Frame(frm)
+        hdr_row.pack(fill="x", padx=12, pady=(0, 4))
+        self.status_label = ttk.Label(hdr_row, text=f"Status: {self.last_status}", wraplength=470)
+        self.status_label.pack(side="left", fill="x", expand=True)
+        dm_wrap = ttk.Frame(hdr_row)
+        dm_wrap.pack(side="right", padx=(8, 0))
+        ttk.Label(dm_wrap, text="Dark Mode", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        dark_tog = DiscordToggle(
+            dm_wrap,
+            value=init_dark,
+            accent=init_acc,
+            bg=init_pal["bg"],
+            on_change=lambda on: self.set_dark_mode(on, persist=True),
+        )
+        dark_tog.pack(side="left")
 
         # --- Tes Live ---
         tbox = ttk.LabelFrame(frm, text="Tes Live (kata muncul saat kamu bicara, tidak mengetik ke aplikasi lain)")
         tbox.pack(fill="x", padx=12, pady=6)
-        trow = ttk.Frame(tbox)
+        trow = ttk.Frame(tbox, style="Card.TFrame")
         trow.pack(fill="x", padx=8, pady=(6, 2))
         self.test_btn = ttk.Button(
             trow,
@@ -3929,21 +4421,155 @@ class DictationEngine:
         self.test_btn.pack(side="left")
         self.meter = ttk.Progressbar(trow, length=200, maximum=100)
         self.meter.pack(side="left", padx=10)
-        self.meter_label = ttk.Label(trow, text="Suara: -")
+        self.meter_label = ttk.Label(trow, text="Suara: -", style="Card.TLabel")
         self.meter_label.pack(side="left")
-        self.live_box = tk.Text(tbox, height=5, wrap="word", font=("Segoe UI", 11))
-        self.live_box.tag_config("tent", foreground="#888888")
+        self.live_box = tk.Text(tbox, height=4, wrap="word", font=("Segoe UI", 11), relief="flat", highlightthickness=1)
+        self.live_box.tag_config("tent", foreground=init_pal["tent"])
         self.live_box.pack(fill="x", padx=8, pady=(2, 2))
+        text_widgets.append((self.live_box, 11))
         ttk.Label(
             tbox,
             text=(
-                "Hitam = kata sudah pasti (inilah yang diketik). Abu-abu = tebakan sementara. "
+                "Teks utama = kata sudah pasti (inilah yang diketik). Abu-abu = tebakan sementara. "
                 "Kalau profil AI aktif, hasil rapi dari AI muncul di bawah setelah kamu berhenti bicara."
             ),
-            wraplength=560,
-            foreground="#666",
+            wraplength=600,
+            style="CardMuted.TLabel",
         ).pack(anchor="w", padx=8, pady=(0, 6))
         self._render_live()
+
+        # --- Cek Artikulasi & Kejernihan Mic ---
+        abox = ttk.LabelFrame(frm, text="Cek Artikulasi & Kejernihan Mic (uji pelafalan, cadel, A B C, & kualitas mic)")
+        abox.pack(fill="x", padx=12, pady=6)
+        arow1 = ttk.Frame(abox, style="Card.TFrame")
+        arow1.pack(fill="x", padx=8, pady=(6, 4))
+        ttk.Label(arow1, text="Kalimat uji:", style="Card.TLabel").pack(side="left")
+        art_prompt_map = {name: txt for name, txt in ARTICULATION_PROMPTS}
+        art_prompt_names = [name for name, _ in ARTICULATION_PROMPTS]
+        art_cat_var = tk.StringVar(value=art_prompt_names[0])
+        art_cat_combo = ttk.Combobox(arow1, textvariable=art_cat_var, values=art_prompt_names, state="readonly", width=26)
+        art_cat_combo.pack(side="left", padx=6)
+
+        art_target_var = tk.StringVar(value=ARTICULATION_PROMPTS[0][1])
+
+        def on_art_cat(_e=None):
+            txt = art_prompt_map.get(art_cat_var.get())
+            if txt:
+                art_target_var.set(txt)
+
+        art_cat_combo.bind("<<ComboboxSelected>>", on_art_cat)
+        art_idx_state = {"i": 0}
+
+        def next_art_prompt():
+            art_idx_state["i"] = (art_idx_state["i"] + 1) % len(ARTICULATION_PROMPTS)
+            nm, tx = ARTICULATION_PROMPTS[art_idx_state["i"]]
+            art_cat_var.set(nm)
+            art_target_var.set(tx)
+
+        ttk.Button(arow1, text="Ganti Kalimat", command=next_art_prompt).pack(side="left")
+        art_btn = ttk.Button(arow1, text="Mulai Cek Artikulasi")
+        art_btn.pack(side="right")
+
+        arow2 = ttk.Frame(abox, style="Card.TFrame")
+        arow2.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Label(arow2, text="Baca teks ini (bisa diedit):", style="CardMuted.TLabel").pack(anchor="w")
+        ttk.Entry(arow2, textvariable=art_target_var).pack(fill="x", pady=(2, 0))
+
+        art_result_box = tk.Text(
+            abox, height=5, wrap="word", font=("Segoe UI", 10),
+            relief="flat", highlightthickness=1, state="disabled",
+        )
+        art_result_box.tag_config("bold", font=("Segoe UI", 10, "bold"))
+        art_result_box.tag_config("ok", foreground=init_pal["ok"], font=("Segoe UI", 10, "bold"))
+        art_result_box.tag_config("near", foreground=init_pal["near"], font=("Segoe UI", 10, "bold"))
+        art_result_box.tag_config("miss", foreground=init_pal["miss"], font=("Segoe UI", 10, "bold"))
+        art_result_box.tag_config("muted", foreground=init_pal["muted"], font=("Segoe UI", 9))
+        art_result_box.pack(fill="x", padx=8, pady=(2, 6))
+        text_widgets.append((art_result_box, 10))
+
+        def _set_art_msg(msg, tag="muted"):
+            if not art_result_box.winfo_exists():
+                return
+            art_result_box.config(state="normal")
+            art_result_box.delete("1.0", "end")
+            art_result_box.insert("end", msg, tag)
+            art_result_box.config(state="disabled")
+
+        _set_art_msg(
+            "Klik 'Mulai Cek Artikulasi', baca kalimat di atas dengan suara normal, lalu klik 'Stop & Nilai'.\n"
+            "Hijau = tepat | Kuning = hampir tepat | Merah = salah tangkap/terlewat + saran penyetelan mic."
+        )
+
+        art_timer_id = {"id": None}
+
+        def _render_art_report(res):
+            if not art_result_box.winfo_exists():
+                return
+            art_result_box.config(state="normal")
+            art_result_box.delete("1.0", "end")
+            sc = res["score"]
+            wpm_txt = f"  |  Tempo: {res['wpm']} kata/menit" if res["wpm"] > 0 else ""
+            art_result_box.insert("end", f"Skor Artikulasi: {sc}% — {res['verdict']}", res["tag"])
+            art_result_box.insert("end", f"{wpm_txt}\n", "muted")
+            if res["items"]:
+                art_result_box.insert("end", "Kata: ", "muted")
+                for idx_w, (tw, st, hw) in enumerate(res["items"]):
+                    if idx_w > 0:
+                        art_result_box.insert("end", " ")
+                    art_result_box.insert("end", tw, st)
+                    if st in ("near", "miss") and hw and _norm(hw) != _norm(tw):
+                        art_result_box.insert("end", f"[{hw}]", "muted")
+                art_result_box.insert("end", "\n")
+            heard_disp = res["heard"] if res["heard"] else "(tidak ada ucapan dikenali)"
+            art_result_box.insert("end", f"Terbaca Whisper: {heard_disp}\n", "muted")
+            au = res["audio"]
+            kons_txt = "Tajam" if au["clarity_ratio"] >= 0.14 else ("Cukup" if au["clarity_ratio"] >= 0.08 else "Teredam")
+            art_result_box.insert(
+                "end",
+                f"Mic: Peak {au['peak']*100:.0f}% | RMS {au['rms']*100:.0f}% | SNR {au['snr_db']:.0f} dB | Konsonan: {kons_txt} ({au['level_note']})\n",
+                "bold",
+            )
+            art_result_box.insert("end", "Saran: " + " ".join(au["tips"]), "muted")
+            art_result_box.config(state="disabled")
+
+        def _finish_art_check():
+            if art_timer_id["id"] is not None:
+                try:
+                    win.after_cancel(art_timer_id["id"])
+                except Exception:
+                    pass
+                art_timer_id["id"] = None
+            if not self._art_active:
+                return
+            target_snap = art_target_var.get().strip()
+            art_btn.config(state="disabled", text="Menilai...")
+            _set_art_msg("Memproses suara lewat Whisper & menganalisis artikulasi...", "muted")
+
+            def worker():
+                try:
+                    res = self.stop_and_eval_articulation(target_snap)
+                    self.ui(lambda r=res: (_render_art_report(r), art_btn.winfo_exists() and art_btn.config(state="normal", text="Mulai Cek Artikulasi")))
+                except Exception as e:
+                    err_txt = f"Gagal menilai artikulasi: {e}"
+                    self.ui(lambda m=err_txt: (_set_art_msg(m, "miss"), art_btn.winfo_exists() and art_btn.config(state="normal", text="Mulai Cek Artikulasi")))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def toggle_art_check():
+            if self._art_active:
+                _finish_art_check()
+                return
+            dev = dev_map.get(mic_var.get())
+            cfg_dev = {"name": dev["name"], "hostapi": dev["hostapi"]} if dev else None
+            ok, info = self.start_articulation_rec(cfg_dev)
+            if ok:
+                art_btn.config(text="Stop & Nilai")
+                _set_art_msg(f"Merekam di '{info}' — silakan baca kalimat di atas, lalu klik 'Stop & Nilai' (maks 15 dtk)...", "ok")
+                art_timer_id["id"] = win.after(15000, _finish_art_check)
+            else:
+                _set_art_msg(info, "miss")
+
+        art_btn.config(command=toggle_art_check)
 
         # --- Mikrofon ---
         mic_box = ttk.LabelFrame(frm, text="Mikrofon")
@@ -3951,7 +4577,8 @@ class DictationEngine:
         self.mic_label = ttk.Label(
             mic_box,
             text=f"Mic terdeteksi (default Windows): {default_mic_label()}",
-            wraplength=560,
+            wraplength=600,
+            style="Card.TLabel",
         )
         self.mic_label.pack(anchor="w", padx=8, pady=(6, 2))
 
@@ -4216,6 +4843,8 @@ class DictationEngine:
             refresh_ns_buttons(self._ns_mode, c)
             slider_dot.config(bg=c)
             refresh_swatches(c)
+            if getattr(self, "_apply_theme_cb", None):
+                self._apply_theme_cb()
 
         for hx, _name in DISCORD_COLOR_PRESETS:
             sw = tk.Canvas(col_row, width=20, height=20, bg=dc_bg, highlightthickness=0, bd=0, cursor="hand2")
@@ -4284,17 +4913,18 @@ class DictationEngine:
 
         refresh_swatches(cur_slider_col)
 
-        test_result = ttk.Label(mic_box, text="", wraplength=560)
+        test_result = ttk.Label(mic_box, text="", wraplength=600, style="CardMuted.TLabel")
 
         def on_mic_selected(event=None):  # langsung diterapkan, tidak menunggu tombol Simpan
-            was_mon = self._mon_active
-            if was_mon:
-                self.stop_mic_monitor()
             self.set_input_device(dev_map.get(mic_var.get()))
-            test_result.config(text="Mic diganti.")
-            if was_mon and self.start_mic_monitor():
-                if self._mon_btn and self._mon_btn.winfo_exists():
-                    self._mon_btn.config(text="Stop Cek Mic")
+            s = self.session
+            if s and s.test_only:
+                self.request("restart_test")
+                test_result.config(text="Mic diganti — Tes Live otomatis dimulai ulang di mic baru.")
+            elif s:
+                test_result.config(text="Mic diganti (berlaku mulai rekaman berikutnya).")
+            else:
+                test_result.config(text="Mic diganti.")
 
         mic_combo.bind("<<ComboboxSelected>>", on_mic_selected)
 
@@ -4316,7 +4946,7 @@ class DictationEngine:
             else:
                 test_result.config(text="Tidak bisa memantau mic (sedang merekam / mic gagal dibuka).")
 
-        btns = ttk.Frame(mic_box)
+        btns = ttk.Frame(mic_box, style="Card.TFrame")
         btns.pack(fill="x", padx=8, pady=4)
         ttk.Button(btns, text="Segarkan", command=do_refresh).pack(side="left")
         test_mic_btn = ttk.Button(btns, text="Tes Mic (2 detik)")
@@ -4391,7 +5021,7 @@ class DictationEngine:
             state="readonly",
         ).pack(side="left", padx=6)
 
-        hk_note = ttk.Label(frm, text="", foreground="#666", wraplength=560)
+        hk_note = ttk.Label(frm, text="", style="Muted.TLabel", wraplength=600)
         hk_note.pack(anchor="w", padx=12)
         sup_var = tk.BooleanVar(value=self.cfg.get("suppress_hotkey", True))
         ttk.Checkbutton(
@@ -4419,7 +5049,7 @@ class DictationEngine:
         ttk.Label(
             out_row,
             text="type = ketik ke kursor | clipboard = hanya salin, nol tombol dikirim",
-            foreground="#666",
+            style="Muted.TLabel",
         ).pack(side="left")
         meth_row = ttk.Frame(frm)
         meth_row.pack(fill="x", padx=12, pady=2)
@@ -4435,14 +5065,14 @@ class DictationEngine:
         ttk.Label(
             meth_row,
             text="auto = browser pakai paste (aman dari shortcut YouTube), lainnya ketik",
-            foreground="#666",
+            style="Muted.TLabel",
         ).pack(side="left")
         blk_row = ttk.Frame(frm)
         blk_row.pack(fill="x", padx=12, pady=2)
         ttk.Label(blk_row, text="Jangan ketik di aplikasi:").pack(side="left")
         blk_var = tk.StringVar(value=", ".join(self.cfg.get("blocked_apps", [])))
         ttk.Entry(blk_row, textvariable=blk_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Label(blk_row, text="mis. game.exe, obs64.exe", foreground="#666").pack(side="left")
+        ttk.Label(blk_row, text="mis. game.exe, obs64.exe", style="Muted.TLabel").pack(side="left")
         inj_var = tk.BooleanVar(value=self.cfg.get("ignore_injected_hotkey", True))
         ttk.Checkbutton(
             frm,
@@ -4474,7 +5104,7 @@ class DictationEngine:
             state="readonly",
         )
         perf_combo.pack(side="left", padx=6)
-        ttk.Label(perf_row, text="hemat = paling ringan | akurat = paling berat", foreground="#666").pack(side="left")
+        ttk.Label(perf_row, text="hemat = paling ringan | akurat = paling berat", style="Muted.TLabel").pack(side="left")
         idle_row = ttk.Frame(frm)
         idle_row.pack(fill="x", padx=12, pady=2)
         ttk.Label(idle_row, text="Bebaskan VRAM setelah idle (menit, 0 = tidak):").pack(side="left")
@@ -4529,12 +5159,14 @@ class DictationEngine:
             gbox,
             variable=glos_en_var,
             text="Aktifkan Glosarium Game 2026 (koreksi nama karakter otomatis + konteks AI 4B/9B, bebas halu)",
+            style="Card.TCheckbutton",
         ).pack(anchor="w", padx=8, pady=(6, 2))
         glos_fuz_var = tk.BooleanVar(value=bool(self.cfg.get("game_glossary_fuzzy", True)))
         ttk.Checkbutton(
             gbox,
             variable=glos_fuz_var,
             text="Koreksi Fonetik & Cadel Cerdas (otomatis rapikan salah dengar nama karakter asing)",
+            style="Card.TCheckbutton",
         ).pack(anchor="w", padx=8, pady=(0, 4))
 
         pack_short_labels = (
@@ -4550,17 +5182,17 @@ class DictationEngine:
         )
         active_packs = set(game_glossary.valid_glossary_packs(self.cfg.get("game_glossary_packs")))
         pack_vars = {}
-        pgrid = ttk.Frame(gbox)
+        pgrid = ttk.Frame(gbox, style="Card.TFrame")
         pgrid.pack(fill="x", padx=8, pady=(2, 4))
         for idx, (pkey, plabel) in enumerate(pack_short_labels):
             v = tk.BooleanVar(value=pkey in active_packs)
             pack_vars[pkey] = v
             r_i, c_i = divmod(idx, 3)
-            ttk.Checkbutton(pgrid, text=plabel, variable=v).grid(row=r_i, column=c_i, sticky="w", padx=(0, 10), pady=1)
+            ttk.Checkbutton(pgrid, text=plabel, variable=v, style="Card.TCheckbutton").grid(row=r_i, column=c_i, sticky="w", padx=(0, 10), pady=1)
         for c_i in range(3):
             pgrid.columnconfigure(c_i, weight=1)
 
-        pbtn_row = ttk.Frame(gbox)
+        pbtn_row = ttk.Frame(gbox, style="Card.TFrame")
         pbtn_row.pack(fill="x", padx=8, pady=(0, 4))
         ttk.Button(
             pbtn_row,
@@ -4575,26 +5207,64 @@ class DictationEngine:
         ttk.Label(
             pbtn_row,
             text="Tips: centang game yang dimainkan agar pencocokan nama karakter makin akurat.",
-            foreground="#666",
+            style="CardMuted.TLabel",
         ).pack(side="left", padx=4)
 
         ttk.Label(
             gbox,
             text="Nama Karakter / Istilah Game Tambahan (pisahkan koma atau baris baru, otomatis dikenali):",
+            style="Card.TLabel",
         ).pack(anchor="w", padx=8, pady=(2, 0))
-        custom_glos_box = scrolledtext.ScrolledText(gbox, height=2, wrap="word")
+        custom_glos_box = scrolledtext.ScrolledText(gbox, height=2, wrap="word", relief="flat", highlightthickness=1)
         custom_glos_box.pack(fill="x", padx=8, pady=(2, 8))
         custom_glos_box.insert("1.0", self.cfg.get("custom_game_terms", ""))
+        text_widgets.append((custom_glos_box, 10))
 
         ttk.Label(frm, text="Kamus Koreksi / Cadel (kata salah = kata benar, 1 per baris):").pack(anchor="w", padx=12)
-        kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+        kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word", relief="flat", highlightthickness=1)
         kamus_box.pack(fill="x", padx=12, pady=(2, 6))
         kamus_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
+        text_widgets.append((kamus_box, 10))
 
         ttk.Label(frm, text="System Prompt untuk AI (cadel, gaya nulis, anti-penolakan):").pack(anchor="w", padx=12)
-        prompt_box = scrolledtext.ScrolledText(frm, height=3, wrap="word")
+        prompt_box = scrolledtext.ScrolledText(frm, height=3, wrap="word", relief="flat", highlightthickness=1)
         prompt_box.pack(fill="x", padx=12, pady=(2, 6))
         prompt_box.insert("1.0", self.cfg.get("system_prompt", ""))
+        text_widgets.append((prompt_box, 10))
+
+        def apply_settings_theme():
+            if not win.winfo_exists():
+                return
+            dark = bool(self.cfg.get("dark_mode", True))
+            acc = _valid_hex_color(self.cfg.get("slider_color"), "#5865F2")
+            pal = apply_ui_theme(win, dark, acc)
+            canvas.configure(bg=pal["bg"])
+            dark_tog.set_value(dark, notify=False)
+            dark_tog.set_color(acc)
+            dark_tog.configure(bg=pal["bg"])
+            dark_tog._redraw()
+            for tw, fsz in text_widgets:
+                if tw.winfo_exists():
+                    tw.configure(
+                        bg=pal["input_bg"],
+                        fg=pal["input_fg"],
+                        insertbackground=pal["input_fg"],
+                        selectbackground=acc,
+                        selectforeground="#FFFFFF",
+                        highlightbackground=pal["border"],
+                        highlightcolor=acc,
+                        font=("Segoe UI", fsz),
+                    )
+            if self.live_box and self.live_box.winfo_exists():
+                self.live_box.tag_config("tent", foreground=pal["tent"])
+            if art_result_box.winfo_exists():
+                art_result_box.tag_config("ok", foreground=pal["ok"])
+                art_result_box.tag_config("near", foreground=pal["near"])
+                art_result_box.tag_config("miss", foreground=pal["miss"])
+                art_result_box.tag_config("muted", foreground=pal["muted"])
+
+        self._apply_theme_cb = apply_settings_theme
+        apply_settings_theme()
 
         def on_save():
             kamus = {}
@@ -4652,6 +5322,7 @@ class DictationEngine:
                 threading.Thread(target=self.apply_profile, args=(new_prof,), daemon=True).start()
             if not self.session:
                 self._set_tray_status(self._ready_text())
+            self._refresh_tray_menu()
             messagebox.showinfo("Tersimpan", "Pengaturan berhasil disimpan dan diterapkan.", parent=win)
             cleanup_win()
             win.destroy()
@@ -4672,6 +5343,7 @@ class DictationEngine:
         self._watch_evt.set()
         self.cancel_hotkey_capture()
         self.stop_mic_monitor()
+        self.stop_articulation_rec()
         if self.listener:
             try:
                 self.listener.stop()

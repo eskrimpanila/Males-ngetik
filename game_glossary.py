@@ -9,6 +9,7 @@ Arsitektur 3 lapis:
 """
 
 import re
+import threading
 
 # ---------------- Paket Glosarium Game 2026 ----------------
 # Tiap paket berisi:
@@ -208,14 +209,15 @@ GAME_GLOSSARY_PACKS = {
     "valorant": {
         "label": "Valorant (Agents 2026 & Callouts)",
         "canon": [
-            "Valorant", "Waylay", "Clove", "Deadlock", "Gekko", "Harbor", "Chamber", "KAY/O",
-            "Reyna", "Breach", "Phoenix", "Cypher", "Brimstone", "Killjoy", "Viper",
+            "Valorant", "Hush", "Miks", "Veto", "Waylay", "Tejo", "Vyse", "Clove", "Deadlock", "Gekko", "Harbor",
+            "Chamber", "KAY/O", "Reyna", "Breach", "Phoenix", "Cypher", "Brimstone", "Killjoy", "Viper",
             "Vandal", "Phantom", "Operator", "Sheriff", "Spectre",
             "Defuse", "Flawless", "Thrifty", "Wallbang", "Radiant", "Ascendant", "Icebox", "Fracture",
         ],
         "aliases": {
             "valoran": "Valorant", "paloran": "Valorant", "faloran": "Valorant",
-            "weilai": "Waylay", "way ley": "Waylay", "klov": "Clove", "dedlok": "Deadlock",
+            "weilai": "Waylay", "way ley": "Waylay", "teho": "Tejo", "fais": "Vyse",
+            "klov": "Clove", "dedlok": "Deadlock",
             "geko": "Gekko", "cember": "Chamber", "kayo": "KAY/O",
             "reina": "Reyna", "bric": "Breach", "foniks": "Phoenix", "feniks": "Phoenix",
             "brimston": "Brimstone", "kiljoi": "Killjoy", "faiper": "Viper",
@@ -253,7 +255,7 @@ GAME_GLOSSARY_PACKS = {
             "arkfeld": "Arkveld", "paliko": "Palico", "sekret": "Seikret",
             "elden ring naitrein": "Elden Ring Nightreign", "malenia": "Malenia", "mesmer": "Messmer", "radan": "Radahn",
             "marfel rifals": "Marvel Rivals", "sailok": "Psylocke",
-            "silksong": "Silksong", "silksong": "Silksong", "heldaifers": "Helldivers",
+            "silksong": "Silksong", "heldaifers": "Helldivers",
             "blek mit wukong": "Black Myth: Wukong", "palworl": "Palworld",
             "mainkraf": "Minecraft", "mainkraft": "Minecraft", "robloks": "Roblox",
             "kaunter straik": "Counter-Strike",
@@ -330,6 +332,15 @@ _PROTECTED_COMMON_WORDS = frozenset((
     "update", "upload", "usage", "using", "usual", "value", "version", "video", "voice", "watch", "water",
     "where", "which", "while", "white", "whole", "window", "without", "world", "worry", "worse", "worst",
     "worth", "would", "write", "wrong", "young",
+    # Hari, bulan, & kata bahasa Inggris/Indonesia umum yang kebetulan sama dengan nama karakter/senjata game
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
+    "operator", "chamber", "harbor", "lighter", "robin", "sparkle", "phantom", "breach", "viper", "encore",
+    "blade", "banner", "wanderer", "sheriff", "phoenix", "deadlock", "spectre", "fracture", "radiant",
+    "flawless", "thrifty", "defuse", "vengeance", "purify", "flicker", "retribution", "constellation",
+    "convene", "echo", "rover", "ember", "horizon", "hush", "veto", "pelita", "fajar", "tiara", "biara",
+    "juara", "muara", "segera", "saudara", "sementara", "tentara", "penjara", "menara", "wisata", "wanita",
+    "jelita", "derita", "berani", "pulau", "kamera",
 ))
 
 # Kata pendek/umum yang tidak boleh digabung menjadi bigram fuzzy
@@ -447,7 +458,10 @@ def valid_glossary_packs(packs):
 
 
 class _CompiledGlossary:
-    __slots__ = ("alias_pat", "alias_map", "exact_canon", "single_entries", "by_pkey", "by_group", "hotwords_list", "llm_hint")
+    __slots__ = (
+        "alias_pat", "alias_map", "exact_multi_pat", "exact_multi_map",
+        "exact_canon", "single_entries", "by_pkey", "by_group", "hotwords_list", "llm_hint",
+    )
 
     def __init__(self, packs, custom_terms, cadel):
         aliases = {}
@@ -487,8 +501,9 @@ class _CompiledGlossary:
             self.alias_pat = None
             self.alias_map = {}
 
-        # Peta kapitalisasi eksak untuk nama resmi (mis. "mavuika" -> "Mavuika", "cartethyia" -> "Cartethyia")
+        # Peta kapitalisasi eksak untuk nama resmi (1 kata & multi-kata 2-3+ kata)
         self.exact_canon = {}
+        exact_multi = {}
         self.single_entries = []
         self.by_pkey = {}
         self.by_group = {}
@@ -496,11 +511,15 @@ class _CompiledGlossary:
             raw_clean = _ALPHA_ONLY_RE.sub("", term.lower())
             if not raw_clean:
                 continue
+            lo_term = term.lower()
             # Kapitalisasi eksak hanya untuk nama yang punya huruf kapital & tidak bertabrakan dengan kata biasa
-            if any(c.isupper() for c in term) and term.lower() not in _PROTECTED_COMMON_WORDS:
-                self.exact_canon[term.lower()] = term
+            if any(c.isupper() for c in term) and lo_term not in _PROTECTED_COMMON_WORDS:
+                if " " in term:
+                    exact_multi[lo_term] = term
+                else:
+                    self.exact_canon[lo_term] = term
             # Indeks fuzzy fonetik untuk nama >= 5 huruf (1 kata atau multi-kata tanpa spasi)
-            if len(raw_clean) >= 5 and raw_clean not in _PROTECTED_COMMON_WORDS:
+            if len(raw_clean) >= 5 and raw_clean not in _PROTECTED_COMMON_WORDS and lo_term not in _PROTECTED_COMMON_WORDS:
                 pk = _phonetic_key(raw_clean, cadel=cadel)
                 if len(pk) >= 4:
                     entry = (term, raw_clean, pk)
@@ -508,6 +527,16 @@ class _CompiledGlossary:
                     self.by_pkey.setdefault(pk, []).append(entry)
                     grp = _first_char_group(raw_clean[0], cadel=cadel)
                     self.by_group.setdefault(grp, []).append(entry)
+        if exact_multi:
+            mkeys = sorted(exact_multi.keys(), key=len, reverse=True)
+            self.exact_multi_pat = re.compile(
+                r"(?<!\w)(?:" + "|".join(re.escape(k) for k in mkeys) + r")(?!\w)",
+                flags=re.IGNORECASE,
+            )
+            self.exact_multi_map = exact_multi
+        else:
+            self.exact_multi_pat = None
+            self.exact_multi_map = {}
 
         # Hotwords terfokus (maks 55 istilah terbaik agar faster-whisper tetap tajam & tidak terdilusi)
         hw = []
@@ -593,9 +622,11 @@ class _CompiledGlossary:
     def apply(self, text, fuzzy=True, cadel=True):
         if not text:
             return text
-        # 1. Terapkan alias eksak salah-dengar
+        # 1. Terapkan alias eksak salah-dengar & kapitalisasi nama resmi multi-kata (2-3+ kata, selalu aktif walau fuzzy=False)
         if self.alias_pat is not None:
             text = self.alias_pat.sub(lambda m: self.alias_map.get(m.group(0).lower(), m.group(0)), text)
+        if self.exact_multi_pat is not None:
+            text = self.exact_multi_pat.sub(lambda m: self.exact_multi_map.get(m.group(0).lower(), m.group(0)), text)
 
         parts = _TOKEN_SPLIT_RE.findall(text)
         if not parts:
@@ -657,6 +688,7 @@ class _CompiledGlossary:
 
 
 _GLOSSARY_CACHE = (None, None)
+_GLOSSARY_LOCK = threading.Lock()
 
 
 def get_compiled_glossary(packs, custom_terms="", cadel=True):
@@ -664,9 +696,16 @@ def get_compiled_glossary(packs, custom_terms="", cadel=True):
     norm_packs = tuple(valid_glossary_packs(packs))
     norm_custom = tuple(parse_custom_terms(custom_terms))
     sig = (norm_packs, norm_custom, bool(cadel))
-    if _GLOSSARY_CACHE[0] != sig:
-        _GLOSSARY_CACHE = (sig, _CompiledGlossary(norm_packs, norm_custom, bool(cadel)))
-    return _GLOSSARY_CACHE[1]
+    snap = _GLOSSARY_CACHE
+    if snap[0] == sig:
+        return snap[1]
+    with _GLOSSARY_LOCK:
+        snap = _GLOSSARY_CACHE
+        if snap[0] == sig:
+            return snap[1]
+        compiled = _CompiledGlossary(norm_packs, norm_custom, bool(cadel))
+        _GLOSSARY_CACHE = (sig, compiled)
+        return compiled
 
 
 def apply_game_glossary(text, packs, custom_terms="", fuzzy=True, cadel=True):

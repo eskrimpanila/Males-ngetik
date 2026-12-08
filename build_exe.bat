@@ -18,7 +18,7 @@ call venv\Scripts\activate.bat
 pip install -r requirements.txt
 pyinstaller --noconfirm --noconsole --onedir --noupx --name "PrivateDictation" ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime ^
-  --collect-all av --collect-all sounddevice --hidden-import pystray._win32 app.py
+  --collect-all av --collect-all sounddevice --hidden-import pystray._win32 --hidden-import game_glossary app.py
 
 echo [4/5] Menyalin DLL CUDA (cublas/cudnn) ke dist\PrivateDictation\cuda_dlls...
 mkdir "dist\PrivateDictation\cuda_dlls" 2>nul
