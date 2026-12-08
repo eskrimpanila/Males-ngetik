@@ -311,6 +311,14 @@ _PROTECTED_COMMON_WORDS = frozenset((
     "harga", "uang", "duit", "nomor", "angka", "huruf", "warna", "merah", "biru", "hijau", "kuning",
     "hitam", "putih", "ungu", "jingga", "coklat", "selamat", "terima", "terimakasih", "maaf", "permisi",
     "halo", "hai", "oke", "baiklah", "mantap", "siap", "sabar", "tenang", "santuy", "santai",
+    # Kata percakapan santai / slang Indonesia & imbuhan umum yang sering salah terpelajari oleh auto-learn
+    "gak", "enggak", "nggak", "ngga", "ndak", "udah", "belom", "kalo", "karna", "emang", "memang",
+    "cuman", "doang", "gimana", "ngapain", "bener", "pinter", "seger", "kek", "kayak", "kaya",
+    "kali", "kain", "memuji", "puji", "baju", "celana", "sepatu", "topi", "kunci", "pintu", "meja",
+    "kursi", "lampu", "jam", "buku", "pena", "tas", "dompet", "gelas", "piring", "sendok", "garpu",
+    "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh",
+    "seratus", "seribu", "ribu", "juta", "puluh", "ratus", "cuy", "bro", "bang", "mbak", "guys", "gaes",
+    "anjir", "wkwk", "haha", "hehe", "sip", "yuk", "ayo", "nih", "tuh", "yah", "mah", "wah",
     # Bahasa Inggris sehari-hari yang sering muncul di ucapan santai
     "about", "after", "again", "always", "because", "before", "better", "between", "bring", "build",
     "change", "check", "clean", "clear", "click", "close", "color", "could", "count", "create",
@@ -430,23 +438,43 @@ def _sim_ratio(a, b):
     return max(0.0, 1.0 - d / m)
 
 
+_FILLER_TERMS = frozenset(("dll", "dsb", "dst", "etc", "dan lain lain"))
+
+
 def parse_custom_terms(raw):
-    """Parse input teks custom (dipisahkan koma / titik koma / baris baru) menjadi list unik bersih."""
+    """Parse input teks custom (dipisahkan koma / titik koma / baris baru) menjadi list unik bersih.
+    Aman terhadap teks copy-paste berformat 'Kategori (...): Nama1, Nama2, dll.'."""
     if not raw:
         return []
     if isinstance(raw, (list, tuple)):
-        items = [str(x).strip() for x in raw]
+        chunks = [str(x) for x in raw]
     else:
-        items = [x.strip() for x in re.split(r"[,\n;]+", str(raw))]
+        chunks = re.split(r"[\n;]+", str(raw))
     seen = set()
     out = []
-    for it in items:
-        if not it or len(it) < 2:
+    for line in chunks:
+        line = line.strip()
+        if not line:
             continue
-        lo = it.lower()
-        if lo not in seen:
-            seen.add(lo)
-            out.append(it)
+        # Jika baris punya header kategori seperti "Genshin Impact (Natlan 2026): Mavuika, Citlali" -> ambil bagian sesudah ':'
+        if ":" in line:
+            head, tail = line.split(":", 1)
+            if tail.strip() and (
+                any(ch in head for ch in ("(", "&", "/", "–", "-"))
+                or any(d.isdigit() for d in head)
+                or len(head.split()) >= 3
+            ):
+                line = tail
+        for part in line.split(","):
+            it = part.strip().lstrip("-•* \t").rstrip(".,;: \t")
+            if not it or len(it) < 2:
+                continue
+            lo = it.lower()
+            if lo in _FILLER_TERMS or lo.startswith("dll"):
+                continue
+            if lo not in seen:
+                seen.add(lo)
+                out.append(it)
     return out
 
 

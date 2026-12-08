@@ -691,8 +691,11 @@ ARTICULATION_PROMPTS = (
 def extract_articulation_corrections(res, existing_kamus=None):
     """Ekstrak pasangan salah-dengar suara yang aman dari hasil Cek Artikulasi -> untuk dipelajari ke Kamus Koreksi."""
     items = (res or {}).get("items") or []
-    existing = {str(k).lower(): str(v) for k, v in (existing_kamus or {}).items()}
+    existing = {str(k).strip().lower(): str(v).strip() for k, v in (existing_kamus or {}).items() if str(k).strip()}
+    existing_vals = {v.lower() for v in existing.values() if v}
+    glos = game_glossary.get_compiled_glossary(game_glossary.DEFAULT_GLOSSARY_PACKS)
     learned = {}
+    learned_vals = set()
     for idx, (tw, status, hw) in enumerate(items):
         if status not in ("near", "miss") or not hw:
             continue
@@ -702,8 +705,11 @@ def extract_articulation_corrections(res, existing_kamus=None):
             continue
         if len(h_key) < 3 or len(t_norm) < 3:
             continue
-        # Lindungi kata umum bahasa Indonesia/Inggris agar tidak pernah membuat aturan koreksi yang merusak kalimat lain
+        # Lindungi kata umum & slang Indonesia/Inggris agar tidak pernah membuat aturan merusak kalimat lain
         if h_key in game_glossary._PROTECTED_COMMON_WORDS or h_key in game_glossary._NO_JOIN_WORDS:
+            continue
+        # Jangan pernah menimpa target yang sudah menjadi hasil koreksi aturan lain (cegah rantai/siklus)
+        if h_key in existing_vals or h_key in learned_vals:
             continue
         sim = difflib.SequenceMatcher(None, h_key, t_norm).ratio()
         p_sim = difflib.SequenceMatcher(
@@ -711,16 +717,28 @@ def extract_articulation_corrections(res, existing_kamus=None):
             game_glossary._phonetic_key(h_key, cadel=True),
             game_glossary._phonetic_key(t_norm, cadel=True),
         ).ratio()
-        if max(sim, p_sim) < 0.58:
+        # Syarat ketat: hindari pasangan terlalu pendek atau berbeda jauh (mis. 'kek'->'keqing', 'kali'->'klien')
+        if len(h_key) <= 4:
+            if sim < 0.65 or abs(len(h_key) - len(t_norm)) > 1:
+                continue
+        elif sim < 0.50 or max(sim, p_sim) < 0.65:
             continue
-        # Jaga kapitalisasi nama diri / karakter (mis. Mavuika, Rara), tapi normalkan kata biasa di awal kalimat (Ejaan -> ejaan)
-        if idx == 0 and tw[:1].isupper() and tw[1:].islower() and tw.lower() not in ("mavuika", "neuvillette", "cartethyia", "castorice", "rara"):
+        # Tentukan kapitalisasi target: utamakan nama resmi Glosarium Game, normalkan kata biasa di awal kalimat
+        canon_hit = glos.exact_canon.get(t_norm)
+        if canon_hit:
+            target_val = canon_hit
+        elif idx == 0 and tw[:1].isupper() and tw[1:].islower():
             target_val = tw.lower()
         else:
             target_val = tw
+        # Cegah aturan siklus bolak-balik (mis. 'gak'->'enggak' sekaligus 'enggak'->'gak')
+        t_low = target_val.lower()
+        if t_low in existing or t_low in learned:
+            continue
         if existing.get(h_key) == target_val or learned.get(h_key) == target_val:
             continue
         learned[h_key] = target_val
+        learned_vals.add(t_low)
     return learned
 
 
@@ -1133,7 +1151,16 @@ def apply_kamus(text, kamus):
     global _KAMUS_CACHE
     if not text or not kamus:
         return text
-    sig = tuple(sorted((str(k).lower(), str(v)) for k, v in kamus.items() if k))
+    sig = tuple(
+        sorted(
+            (str(k).strip().lower(), str(v).strip())
+            for k, v in kamus.items()
+            if str(k).strip()
+            and str(v).strip()
+            and str(k).strip().lower() != str(v).strip()
+            and str(k).strip().lower() != "contoh salah"
+        )
+    )
     if not sig:
         return text
     if _KAMUS_CACHE[0] != sig:
@@ -2719,6 +2746,8 @@ class DictationEngine:
         self._art_rms = 0.0
         self._art_raw_peak = 0.0
         self._art_auto_timer = None
+        self._art_reset_ui_cb = None
+        self._last_toggle_req_ts = 0.0
         self._apply_theme_cb = None
         self.live_confirmed = ""
         self.live_tentative = ""
@@ -3289,11 +3318,26 @@ class DictationEngine:
         return None
 
     def _hotwords(self):
-        # JANGAN suntikkan daftar panjang Glosarium Game ke hotwords faster-whisper:
-        # pada large-v3-turbo, hotwords panjang memicu model mengulang nama karakter saat ada dengungan/napas.
-        # Koreksi Glosarium Game berjalan 100% aman di pasca-transkripsi (alias + fonetik/cadel + konteks LLM).
-        vals = [v.strip() for v in self.cfg.get("kamus_koreksi", {}).values() if v and v != "Contoh Benar"]
-        return " ".join(vals[:20]) if vals else None
+        # Hanya kirim maksimal 12 istilah unik non-umum (>= 4 huruf) dari kamus_koreksi agar tidak memicu halusinasi
+        out = []
+        seen = set()
+        for v in self.cfg.get("kamus_koreksi", {}).values():
+            s = str(v or "").strip()
+            lo = s.lower()
+            if (
+                not s
+                or len(s) < 4
+                or lo == "contoh benar"
+                or lo in seen
+                or lo in game_glossary._PROTECTED_COMMON_WORDS
+                or lo in game_glossary._NO_JOIN_WORDS
+            ):
+                continue
+            seen.add(lo)
+            out.append(s)
+            if len(out) >= 12:
+                break
+        return " ".join(out) if out else None
 
     def _run_whisper(self, fn):
         if self.whisper is None and self._sleeping:
@@ -3539,16 +3583,26 @@ class DictationEngine:
         return flag
 
     def learn_articulation_corrections(self, pairs):
-        """Terapkan pasangan hasil pelatihan Cek Artikulasi ke kamus_koreksi dan simpan ke config.json."""
+        """Terapkan pasangan hasil pelatihan Cek Artikulasi ke kamus_koreksi (anti-siklus) dan simpan ke config.json."""
         if not pairs:
             return {}
         kamus = self.cfg.setdefault("kamus_koreksi", {})
+        low_keys = {str(k).strip().lower() for k in kamus if str(k).strip()}
+        low_vals = {str(v).strip().lower() for v in kamus.values() if str(v).strip()}
         added = {}
         for k, v in pairs.items():
             kk = str(k).strip().lower()
             vv = str(v).strip()
-            if kk and vv and kamus.get(kk) != vv:
+            v_low = vv.lower()
+            if not kk or not vv or kk == vv:
+                continue
+            # Cegah siklus/rantai bolak-balik (mis. gak <-> enggak), sambil tetap mengizinkan aturan kapitalisasi (ai -> AI)
+            if v_low != kk and (v_low in low_keys or kk in low_vals):
+                continue
+            if kamus.get(kk) != vv:
                 kamus[kk] = vv
+                low_keys.add(kk)
+                low_vals.add(v_low)
                 added[kk] = vv
         if added:
             save_config(self.cfg)
@@ -3609,9 +3663,11 @@ class DictationEngine:
         finally:
             self._audio_lock.release()
 
-    def stop_articulation_rec(self):
+    def stop_articulation_rec(self, reset_ui=True):
         """Hentikan rekaman Cek Artikulasi tanpa menilai (mis. saat jendela ditutup atau rekaman utama dimulai)."""
+        was_active = False
         with self._audio_lock:
+            was_active = self._art_active
             st, self._art_stream = self._art_stream, None
             self._art_active = False
             self._art_rms = 0.0
@@ -3625,11 +3681,15 @@ class DictationEngine:
                     st.close()
                 except Exception:
                     pass
+        if reset_ui and was_active:
+            cb = getattr(self, "_art_reset_ui_cb", None)
+            if cb is not None and self.settings_win is not None:
+                self.ui(cb)
         return chunks, rate, raw_peak, dur
 
     def stop_and_eval_articulation(self, target_text):
         """Hentikan rekaman Cek Artikulasi, proses lewat DSP + Whisper + Koreksi, lalu kembalikan hasil penilaian."""
-        chunks, rate, raw_peak, dur = self.stop_articulation_rec()
+        chunks, rate, raw_peak, dur = self.stop_articulation_rec(reset_ui=False)
         if not chunks:
             return evaluate_articulation(target_text, "", duration_s=dur, audio_clean=None, raw_peak=0.0)
         self._begin_busy()
@@ -3801,6 +3861,12 @@ class DictationEngine:
 
     # ---- controller: SEMUA start/stop lewat satu thread, berurutan (anti-race) ----
     def request(self, *cmd):
+        if cmd and cmd[0] in ("toggle", "toggle_test"):
+            now = time.monotonic()
+            # Debounce 350ms agar double-click tombol Tes Live / bounce hotkey tidak memicu sesi 0.0 detik
+            if now - getattr(self, "_last_toggle_req_ts", 0.0) < 0.35:
+                return
+            self._last_toggle_req_ts = now
         self.cmd_q.put(cmd)
 
     def toggle_recording(self):
@@ -4432,7 +4498,8 @@ class DictationEngine:
         def cleanup_win():
             self.cancel_hotkey_capture()
             self.stop_mic_monitor()
-            self.stop_articulation_rec()
+            self.stop_articulation_rec(reset_ui=False)
+            self._art_reset_ui_cb = None
             self._apply_theme_cb = None
             try:
                 win.unbind_all("<MouseWheel>")
@@ -4575,11 +4642,19 @@ class DictationEngine:
         art_pending_pairs = {}
         kamus_box_ref = {"w": None}
 
-        def _sync_kamus_box_from_cfg():
+        def _append_kamus_box(added_pairs):
             kb = kamus_box_ref["w"]
-            if kb is not None and kb.winfo_exists():
-                kb.delete("1.0", "end")
-                kb.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
+            if kb is None or not kb.winfo_exists() or not added_pairs:
+                return
+            raw_text = kb.get("1.0", "end-1c")
+            existing_keys = set()
+            for ln in raw_text.splitlines():
+                if "=" in ln:
+                    existing_keys.add(ln.split("=", 1)[0].strip().lower())
+            new_lines = [f"{k} = {v}" for k, v in added_pairs.items() if k.lower() not in existing_keys]
+            if new_lines:
+                prefix = "\n" if raw_text and not raw_text.endswith("\n") else ""
+                kb.insert("end-1c", prefix + "\n".join(new_lines))
 
         def _apply_pending_art_pairs():
             if not art_pending_pairs:
@@ -4589,7 +4664,7 @@ class DictationEngine:
             if art_apply_btn.winfo_exists():
                 art_apply_btn.config(state="disabled", text="Tersimpan ke Kamus ✓")
             if added:
-                _sync_kamus_box_from_cfg()
+                _append_kamus_box(added)
                 summary = ", ".join(f"{k} -> {v}" for k, v in added.items())
                 if art_result_box.winfo_exists():
                     art_result_box.config(state="normal")
@@ -4651,7 +4726,7 @@ class DictationEngine:
                     added = self.learn_articulation_corrections(dict(art_pending_pairs))
                     art_pending_pairs.clear()
                     if added:
-                        _sync_kamus_box_from_cfg()
+                        _append_kamus_box(added)
                     art_result_box.insert("end", f"\nOtomatis dipelajari ke Kamus ({len(pairs)}): {preview}", "ok")
                     if art_apply_btn.winfo_exists():
                         art_apply_btn.config(state="disabled", text="Otomatis Tersimpan ✓")
@@ -4702,6 +4777,19 @@ class DictationEngine:
                 _set_art_msg(info, "miss")
 
         art_btn.config(command=toggle_art_check)
+
+        def _reset_art_ui_external():
+            if art_timer_id["id"] is not None:
+                try:
+                    win.after_cancel(art_timer_id["id"])
+                except Exception:
+                    pass
+                art_timer_id["id"] = None
+            if art_btn.winfo_exists():
+                art_btn.config(state="normal", text="Mulai Cek Artikulasi")
+            _set_art_msg("Cek Artikulasi dihentikan karena rekaman utama / aksi mic lain dimulai.", "muted")
+
+        self._art_reset_ui_cb = _reset_art_ui_external
 
         # --- Mikrofon ---
         mic_box = ttk.LabelFrame(frm, text="Mikrofon")
