@@ -8,6 +8,7 @@ __pycache__/
 build/
 dist/
 _backup_data/
+installer_output/
 
 # Runtime config, logs, binaries & local models
 config.json

@@ -16,7 +16,7 @@ echo [3/5] Menyiapkan environment dan mem-build PrivateDictation.exe...
 if not exist "venv" python -m venv venv
 call venv\Scripts\activate.bat
 pip install -r requirements.txt
-pyinstaller --noconfirm --noconsole --onedir --noupx --name "PrivateDictation" ^
+pyinstaller --noconfirm --noconsole --onedir --noupx --name "PrivateDictation" --icon "app_icon.ico" ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime ^
   --collect-all av --collect-all sounddevice --hidden-import pystray._win32 --hidden-import game_glossary app.py
 
