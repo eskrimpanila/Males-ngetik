@@ -380,6 +380,7 @@ DEFAULT_CONFIG = {
     "game_glossary_fuzzy": True,  # pencocokan fonetik/cadel cerdas untuk nama karakter asing tanpa typo
     "game_glossary_packs": list(game_glossary.DEFAULT_GLOSSARY_PACKS),
     "custom_game_terms": "",  # nama karakter/istilah game tambahan buatan pengguna (pisahkan koma/baris baru)
+    "articulation_auto_learn": False,  # otomatis simpan pola salah-dengar dari Cek Artikulasi ke Kamus Koreksi
     "hallucination_phrases": [  # kalimat 'pamungkas video' yang sering dikarang Whisper saat hening/noise
         "selamat menikmati", "selamat menyaksikan", "selamat menonton",
         "terima kasih telah menonton", "terima kasih sudah menonton",
@@ -681,9 +682,46 @@ ARTICULATION_PROMPTS = (
     ("Standar & Kejernihan Mic", "Halo, saya sedang menguji kejernihan mikrofon dan artikulasi suara hari ini."),
     ("Latihan Cadel (R / L / S / C)", "Rara lari pagi ke rumah baru lalu membeli roti segar di pasar."),
     ("Ejaan Huruf (A B C)", "Ejaan huruf A B C D E F G dan H I J K L M N."),
+    ("Vokal & Akhiran (H / N / R / L)", "Ejaan huruf, pilihan bahasa, kesalahan ketik, dan pengaturan mikrofon sudah rapi."),
     ("Karakter Game 2026", "Saya mau gacha Mavuika, Neuvillette, Cartethyia, dan Castorice di banner terbaru."),
     ("Kalimat Cepat & Konsonan", "Tolong kirim laporan proyek komputer sekarang, jangan sampai terlambat."),
 )
+
+
+def extract_articulation_corrections(res, existing_kamus=None):
+    """Ekstrak pasangan salah-dengar suara yang aman dari hasil Cek Artikulasi -> untuk dipelajari ke Kamus Koreksi."""
+    items = (res or {}).get("items") or []
+    existing = {str(k).lower(): str(v) for k, v in (existing_kamus or {}).items()}
+    learned = {}
+    for idx, (tw, status, hw) in enumerate(items):
+        if status not in ("near", "miss") or not hw:
+            continue
+        h_key = _norm(hw)
+        t_norm = _norm(tw)
+        if not h_key or not t_norm or h_key == t_norm:
+            continue
+        if len(h_key) < 3 or len(t_norm) < 3:
+            continue
+        # Lindungi kata umum bahasa Indonesia/Inggris agar tidak pernah membuat aturan koreksi yang merusak kalimat lain
+        if h_key in game_glossary._PROTECTED_COMMON_WORDS or h_key in game_glossary._NO_JOIN_WORDS:
+            continue
+        sim = difflib.SequenceMatcher(None, h_key, t_norm).ratio()
+        p_sim = difflib.SequenceMatcher(
+            None,
+            game_glossary._phonetic_key(h_key, cadel=True),
+            game_glossary._phonetic_key(t_norm, cadel=True),
+        ).ratio()
+        if max(sim, p_sim) < 0.58:
+            continue
+        # Jaga kapitalisasi nama diri / karakter (mis. Mavuika, Rara), tapi normalkan kata biasa di awal kalimat (Ejaan -> ejaan)
+        if idx == 0 and tw[:1].isupper() and tw[1:].islower() and tw.lower() not in ("mavuika", "neuvillette", "cartethyia", "castorice", "rara"):
+            target_val = tw.lower()
+        else:
+            target_val = tw
+        if existing.get(h_key) == target_val or learned.get(h_key) == target_val:
+            continue
+        learned[h_key] = target_val
+    return learned
 
 
 def analyze_audio_clarity(audio_clean, raw_peak=None, sr=TARGET_SR):
@@ -865,6 +903,7 @@ def load_config():
         merged["game_glossary_fuzzy"] = bool(merged.get("game_glossary_fuzzy", True))
         merged["game_glossary_packs"] = game_glossary.valid_glossary_packs(merged.get("game_glossary_packs"))
         merged["custom_game_terms"] = str(merged.get("custom_game_terms") or "")
+        merged["articulation_auto_learn"] = bool(merged.get("articulation_auto_learn", False))
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
         merged["dark_mode"] = bool(merged.get("dark_mode", True))
@@ -1103,7 +1142,18 @@ def apply_kamus(text, kamus):
         pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)", flags=re.IGNORECASE)
         _KAMUS_CACHE = (sig, entries, pat)
     _, entries, pat = _KAMUS_CACHE
-    return pat.sub(lambda m: entries.get(m.group(0).lower(), m.group(0)), text)
+
+    def _sub(m):
+        src = m.group(0)
+        dst = entries.get(src.lower(), src)
+        if dst.islower():
+            if src.isupper():
+                return dst.upper()
+            if src[:1].isupper():
+                return dst[:1].upper() + dst[1:]
+        return dst
+
+    return pat.sub(_sub, text)
 
 
 def accept_llm(raw, out):
@@ -3488,6 +3538,23 @@ class DictationEngine:
             self.ui(cb)
         return flag
 
+    def learn_articulation_corrections(self, pairs):
+        """Terapkan pasangan hasil pelatihan Cek Artikulasi ke kamus_koreksi dan simpan ke config.json."""
+        if not pairs:
+            return {}
+        kamus = self.cfg.setdefault("kamus_koreksi", {})
+        added = {}
+        for k, v in pairs.items():
+            kk = str(k).strip().lower()
+            vv = str(v).strip()
+            if kk and vv and kamus.get(kk) != vv:
+                kamus[kk] = vv
+                added[kk] = vv
+        if added:
+            save_config(self.cfg)
+            write_log(f"Pelatihan artikulasi diterapkan ke Kamus: +{len(added)} pola")
+        return added
+
     def start_articulation_rec(self, dev_cfg=None):
         """Mulai rekam pendek untuk Cek Artikulasi & Kejernihan Mic lewat pipeline DSP yang sama dengan dikte asli."""
         if self.recording or self._art_active:
@@ -4484,8 +4551,53 @@ class DictationEngine:
         art_result_box.tag_config("near", foreground=init_pal["near"], font=("Segoe UI", 10, "bold"))
         art_result_box.tag_config("miss", foreground=init_pal["miss"], font=("Segoe UI", 10, "bold"))
         art_result_box.tag_config("muted", foreground=init_pal["muted"], font=("Segoe UI", 9))
-        art_result_box.pack(fill="x", padx=8, pady=(2, 6))
+        art_result_box.pack(fill="x", padx=8, pady=(2, 4))
         text_widgets.append((art_result_box, 10))
+
+        arow3 = ttk.Frame(abox, style="Card.TFrame")
+        arow3.pack(fill="x", padx=8, pady=(0, 6))
+        art_auto_var = tk.BooleanVar(value=bool(self.cfg.get("articulation_auto_learn", False)))
+
+        def on_art_auto_toggle():
+            self.cfg["articulation_auto_learn"] = bool(art_auto_var.get())
+            save_config(self.cfg)
+
+        ttk.Checkbutton(
+            arow3,
+            variable=art_auto_var,
+            text="Otomatis pelajari pola salah-dengar ke Kamus",
+            style="Card.TCheckbutton",
+            command=on_art_auto_toggle,
+        ).pack(side="left")
+        art_apply_btn = ttk.Button(arow3, text="Terapkan ke Kamus", state="disabled")
+        art_apply_btn.pack(side="right")
+
+        art_pending_pairs = {}
+        kamus_box_ref = {"w": None}
+
+        def _sync_kamus_box_from_cfg():
+            kb = kamus_box_ref["w"]
+            if kb is not None and kb.winfo_exists():
+                kb.delete("1.0", "end")
+                kb.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
+
+        def _apply_pending_art_pairs():
+            if not art_pending_pairs:
+                return
+            added = self.learn_articulation_corrections(dict(art_pending_pairs))
+            art_pending_pairs.clear()
+            if art_apply_btn.winfo_exists():
+                art_apply_btn.config(state="disabled", text="Tersimpan ke Kamus ✓")
+            if added:
+                _sync_kamus_box_from_cfg()
+                summary = ", ".join(f"{k} -> {v}" for k, v in added.items())
+                if art_result_box.winfo_exists():
+                    art_result_box.config(state="normal")
+                    art_result_box.insert("end", f"\nDiterapkan ke Kamus ({len(added)}): {summary}", "ok")
+                    art_result_box.see("end")
+                    art_result_box.config(state="disabled")
+
+        art_apply_btn.config(command=_apply_pending_art_pairs)
 
         def _set_art_msg(msg, tag="muted"):
             if not art_result_box.winfo_exists():
@@ -4530,6 +4642,26 @@ class DictationEngine:
                 "bold",
             )
             art_result_box.insert("end", "Saran: " + " ".join(au["tips"]), "muted")
+            pairs = extract_articulation_corrections(res, existing_kamus=self.cfg.get("kamus_koreksi"))
+            art_pending_pairs.clear()
+            if pairs:
+                art_pending_pairs.update(pairs)
+                preview = ", ".join(f"{k} -> {v}" for k, v in pairs.items())
+                if art_auto_var.get():
+                    added = self.learn_articulation_corrections(dict(art_pending_pairs))
+                    art_pending_pairs.clear()
+                    if added:
+                        _sync_kamus_box_from_cfg()
+                    art_result_box.insert("end", f"\nOtomatis dipelajari ke Kamus ({len(pairs)}): {preview}", "ok")
+                    if art_apply_btn.winfo_exists():
+                        art_apply_btn.config(state="disabled", text="Otomatis Tersimpan ✓")
+                else:
+                    art_result_box.insert("end", f"\nSiap dipelajari ({len(pairs)}): {preview}", "near")
+                    if art_apply_btn.winfo_exists():
+                        art_apply_btn.config(state="normal", text=f"Terapkan ke Kamus (+{len(pairs)})")
+            else:
+                if art_apply_btn.winfo_exists():
+                    art_apply_btn.config(state="disabled", text="Terapkan ke Kamus")
             art_result_box.config(state="disabled")
 
         def _finish_art_check():
@@ -5224,6 +5356,7 @@ class DictationEngine:
         kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word", relief="flat", highlightthickness=1)
         kamus_box.pack(fill="x", padx=12, pady=(2, 6))
         kamus_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
+        kamus_box_ref["w"] = kamus_box
         text_widgets.append((kamus_box, 10))
 
         ttk.Label(frm, text="System Prompt untuk AI (cadel, gaya nulis, anti-penolakan):").pack(anchor="w", padx=12)
@@ -5295,6 +5428,7 @@ class DictationEngine:
             self.cfg["game_glossary_fuzzy"] = bool(glos_fuz_var.get())
             self.cfg["game_glossary_packs"] = [k for k, v in pack_vars.items() if v.get()]
             self.cfg["custom_game_terms"] = custom_glos_box.get("1.0", "end").strip()
+            self.cfg["articulation_auto_learn"] = bool(art_auto_var.get())
             self.cfg["output_mode"] = out_var.get()
             self.cfg["output_method"] = meth_var.get()
             self.cfg["blocked_apps"] = [x.strip().lower() for x in blk_var.get().split(",") if x.strip()]
