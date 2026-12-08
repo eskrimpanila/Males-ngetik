@@ -313,6 +313,7 @@ def cuda_ready():
 
 setup_cuda_dlls()
 
+import game_glossary
 import numpy as np
 import pyperclip
 import pystray
@@ -373,6 +374,10 @@ DEFAULT_CONFIG = {
     "live_max_buffer": 10,  # detik audio maksimum yang diproses ulang tiap langkah
     "min_voice_rms": 0.01,  # di bawah level ini dianggap bukan suara (turunkan kalau suaramu sangat pelan)
     "cadel_mode": True,  # koreksi khusus pelafalan agak cadel (R/L, S/C/Z) + ejaan huruf A B C
+    "game_glossary_enabled": True,  # glosarium game 2026 (hotwords Whisper + koreksi nama karakter + konteks AI)
+    "game_glossary_fuzzy": True,  # pencocokan fonetik/cadel cerdas untuk nama karakter asing tanpa typo
+    "game_glossary_packs": list(game_glossary.DEFAULT_GLOSSARY_PACKS),
+    "custom_game_terms": "",  # nama karakter/istilah game tambahan buatan pengguna (pisahkan koma/baris baru)
     "hallucination_phrases": [  # kalimat 'pamungkas video' yang sering dikarang Whisper saat hening/noise
         "selamat menikmati", "selamat menyaksikan", "selamat menonton",
         "terima kasih telah menonton", "terima kasih sudah menonton",
@@ -541,6 +546,10 @@ def load_config():
         merged["input_sensitivity"] = _clamp_sensitivity(merged.get("input_sensitivity", -45))
         merged["auto_gain"] = bool(merged.get("auto_gain", False))
         merged["cadel_mode"] = bool(merged.get("cadel_mode", True))
+        merged["game_glossary_enabled"] = bool(merged.get("game_glossary_enabled", True))
+        merged["game_glossary_fuzzy"] = bool(merged.get("game_glossary_fuzzy", True))
+        merged["game_glossary_packs"] = game_glossary.valid_glossary_packs(merged.get("game_glossary_packs"))
+        merged["custom_game_terms"] = str(merged.get("custom_game_terms") or "")
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
         merged["live_interval"] = _clamp_float(merged.get("live_interval", 0.8), 0.25, 5.0, 0.8)
@@ -2518,9 +2527,18 @@ class DictationEngine:
     def _clean_text(self, text):
         if not text:
             return text
-        if self.cfg.get("cadel_mode", True):
+        cadel = bool(self.cfg.get("cadel_mode", True))
+        if cadel:
             text = apply_cadel_fixes(text)
             text = normalize_spelled_letters(text)
+        if self.cfg.get("game_glossary_enabled", True):
+            text = game_glossary.apply_game_glossary(
+                text,
+                self.cfg.get("game_glossary_packs", game_glossary.DEFAULT_GLOSSARY_PACKS),
+                custom_terms=self.cfg.get("custom_game_terms", ""),
+                fuzzy=bool(self.cfg.get("game_glossary_fuzzy", True)),
+                cadel=cadel,
+            )
         return apply_kamus(text, self.cfg.get("kamus_koreksi", {}))
 
     def on_live_commit(self, text, test_only):
@@ -2884,8 +2902,11 @@ class DictationEngine:
         return None
 
     def _hotwords(self):
+        # JANGAN suntikkan daftar panjang Glosarium Game ke hotwords faster-whisper:
+        # pada large-v3-turbo, hotwords panjang memicu model mengulang nama karakter saat ada dengungan/napas.
+        # Koreksi Glosarium Game berjalan 100% aman di pasca-transkripsi (alias + fonetik/cadel + konteks LLM).
         vals = [v.strip() for v in self.cfg.get("kamus_koreksi", {}).values() if v and v != "Contoh Benar"]
-        return " ".join(vals[:30]) if vals else None
+        return " ".join(vals[:20]) if vals else None
 
     def _run_whisper(self, fn):
         if self.whisper is None and self._sleeping:
@@ -3038,6 +3059,11 @@ class DictationEngine:
         save_config(self.cfg)
         if not self.session:
             self._set_tray_status(self._ready_text())
+
+    def set_game_glossary(self, on):
+        self.cfg["game_glossary_enabled"] = bool(on)
+        save_config(self.cfg)
+        self._refresh_tray_menu()
 
     def set_input_device(self, dev):
         self.cfg["input_device"] = {"name": dev["name"], "hostapi": dev["hostapi"]} if dev else None
@@ -3452,7 +3478,16 @@ class DictationEngine:
             return text
         mode = self.cfg.get("writing_mode", "narasi")
         cadel_note = f"\n{CADEL_PROMPT_HINT}" if self.cfg.get("cadel_mode", True) else ""
-        system = f"{self.cfg.get('system_prompt', '')}{cadel_note}\n{MODE_HINTS.get(mode, 'Mode penulisan: ' + mode)}"
+        glos_note = ""
+        if self.cfg.get("game_glossary_enabled", True):
+            hint = game_glossary.get_glossary_llm_hint(
+                self.cfg.get("game_glossary_packs", game_glossary.DEFAULT_GLOSSARY_PACKS),
+                custom_terms=self.cfg.get("custom_game_terms", ""),
+                cadel=bool(self.cfg.get("cadel_mode", True)),
+            )
+            if hint:
+                glos_note = f"\n{hint}"
+        system = f"{self.cfg.get('system_prompt', '')}{cadel_note}{glos_note}\n{MODE_HINTS.get(mode, 'Mode penulisan: ' + mode)}"
         try:
             res = self.llama.http.post(
                 f"http://127.0.0.1:{LLAMA_PORT}/v1/chat/completions",
@@ -3736,6 +3771,11 @@ class DictationEngine:
                 "Rapikan dengan AI setelah live",
                 lambda icon, item: self.set_ai_polish(not self.cfg.get("live_ai_polish", True)),
                 checked=lambda item: self.cfg.get("live_ai_polish", True),
+            ),
+            pystray.MenuItem(
+                "Glosarium Game 2026 (anti-typo karakter)",
+                lambda icon, item: self.set_game_glossary(not self.cfg.get("game_glossary_enabled", True)),
+                checked=lambda item: self.cfg.get("game_glossary_enabled", True),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Mikrofon", pystray.Menu(mic_items)),
@@ -4481,6 +4521,71 @@ class DictationEngine:
         m4_var = gguf_row("File Model 4B (.gguf):", "4B")
         m9_var = gguf_row("File Model 9B (.gguf):", "9B")
 
+        # --- Glosarium Game 2026 ---
+        gbox = ttk.LabelFrame(frm, text="Glosarium Game 2026 (anti-typo nama karakter & istilah game)")
+        gbox.pack(fill="x", padx=12, pady=6)
+        glos_en_var = tk.BooleanVar(value=bool(self.cfg.get("game_glossary_enabled", True)))
+        ttk.Checkbutton(
+            gbox,
+            variable=glos_en_var,
+            text="Aktifkan Glosarium Game 2026 (koreksi nama karakter otomatis + konteks AI 4B/9B, bebas halu)",
+        ).pack(anchor="w", padx=8, pady=(6, 2))
+        glos_fuz_var = tk.BooleanVar(value=bool(self.cfg.get("game_glossary_fuzzy", True)))
+        ttk.Checkbutton(
+            gbox,
+            variable=glos_fuz_var,
+            text="Koreksi Fonetik & Cadel Cerdas (otomatis rapikan salah dengar nama karakter asing)",
+        ).pack(anchor="w", padx=8, pady=(0, 4))
+
+        pack_short_labels = (
+            ("umum", "Umum & Slang ID"),
+            ("genshin", "Genshin Impact (2026)"),
+            ("hsr", "Honkai: Star Rail (2026)"),
+            ("wuwa", "Wuthering Waves (2026)"),
+            ("zzz", "Zenless Zone Zero (2.x)"),
+            ("mlbb", "Mobile Legends (2026)"),
+            ("valorant", "Valorant (2026)"),
+            ("endfield", "Arknights: Endfield"),
+            ("aaa_pc", "AAA PC/Console 2026"),
+        )
+        active_packs = set(game_glossary.valid_glossary_packs(self.cfg.get("game_glossary_packs")))
+        pack_vars = {}
+        pgrid = ttk.Frame(gbox)
+        pgrid.pack(fill="x", padx=8, pady=(2, 4))
+        for idx, (pkey, plabel) in enumerate(pack_short_labels):
+            v = tk.BooleanVar(value=pkey in active_packs)
+            pack_vars[pkey] = v
+            r_i, c_i = divmod(idx, 3)
+            ttk.Checkbutton(pgrid, text=plabel, variable=v).grid(row=r_i, column=c_i, sticky="w", padx=(0, 10), pady=1)
+        for c_i in range(3):
+            pgrid.columnconfigure(c_i, weight=1)
+
+        pbtn_row = ttk.Frame(gbox)
+        pbtn_row.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Button(
+            pbtn_row,
+            text="Pilih Semua",
+            command=lambda: [v.set(True) for v in pack_vars.values()],
+        ).pack(side="left")
+        ttk.Button(
+            pbtn_row,
+            text="Hanya Umum",
+            command=lambda: [v.set(k == "umum") for k, v in pack_vars.items()],
+        ).pack(side="left", padx=6)
+        ttk.Label(
+            pbtn_row,
+            text="Tips: centang game yang dimainkan agar pencocokan nama karakter makin akurat.",
+            foreground="#666",
+        ).pack(side="left", padx=4)
+
+        ttk.Label(
+            gbox,
+            text="Nama Karakter / Istilah Game Tambahan (pisahkan koma atau baris baru, otomatis dikenali):",
+        ).pack(anchor="w", padx=8, pady=(2, 0))
+        custom_glos_box = scrolledtext.ScrolledText(gbox, height=2, wrap="word")
+        custom_glos_box.pack(fill="x", padx=8, pady=(2, 8))
+        custom_glos_box.insert("1.0", self.cfg.get("custom_game_terms", ""))
+
         ttk.Label(frm, text="Kamus Koreksi / Cadel (kata salah = kata benar, 1 per baris):").pack(anchor="w", padx=12)
         kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word")
         kamus_box.pack(fill="x", padx=12, pady=(2, 6))
@@ -4516,6 +4621,10 @@ class DictationEngine:
             self.cfg["live_mode"] = bool(live_var.get())
             self.cfg["live_ai_polish"] = bool(polish_var.get())
             self.cfg["cadel_mode"] = bool(cadel_var.get())
+            self.cfg["game_glossary_enabled"] = bool(glos_en_var.get())
+            self.cfg["game_glossary_fuzzy"] = bool(glos_fuz_var.get())
+            self.cfg["game_glossary_packs"] = [k for k, v in pack_vars.items() if v.get()]
+            self.cfg["custom_game_terms"] = custom_glos_box.get("1.0", "end").strip()
             self.cfg["output_mode"] = out_var.get()
             self.cfg["output_method"] = meth_var.get()
             self.cfg["blocked_apps"] = [x.strip().lower() for x in blk_var.get().split(",") if x.strip()]
