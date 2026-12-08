@@ -1,0 +1,19 @@
+# Python & virtual environment
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# PyInstaller build outputs & backup
+build/
+dist/
+_backup_data/
+
+# Runtime config, logs, binaries & local models
+config.json
+*.log
+models/
+llama_bin/
+cuda_dlls/
+*.gguf
+*.bin
