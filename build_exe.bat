@@ -1,9 +1,11 @@
 @echo off
+setlocal
+cd /d "%~dp0"
 
 echo [1/5] Menutup aplikasi jika masih berjalan...
 taskkill /f /im PrivateDictation.exe >nul 2>&1
 taskkill /f /im llama-server.exe >nul 2>&1
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul
 
 echo [2/5] Mem-backup llama_bin, models, dan config.json jika sudah ada...
 if exist "_backup_data" rmdir /s /q "_backup_data"
@@ -13,12 +15,18 @@ if exist "dist\PrivateDictation\models" xcopy /e /i /y "dist\PrivateDictation\mo
 if exist "dist\PrivateDictation\config.json" copy /y "dist\PrivateDictation\config.json" "_backup_data\config.json" >nul
 
 echo [3/5] Menyiapkan environment dan mem-build PrivateDictation.exe...
-if not exist "venv" python -m venv venv
+if not exist "venv" (
+    python -m venv venv
+    if errorlevel 1 goto :build_fail
+)
 call venv\Scripts\activate.bat
 pip install -r requirements.txt
+if errorlevel 1 goto :build_fail
 pyinstaller --noconfirm --noconsole --onedir --noupx --name "PrivateDictation" --icon "app_icon.ico" ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all onnxruntime ^
   --collect-all av --collect-all sounddevice --hidden-import pystray._win32 --hidden-import game_glossary app.py
+if errorlevel 1 goto :build_fail
+if not exist "dist\PrivateDictation\PrivateDictation.exe" goto :build_fail
 
 echo [4/5] Menyalin DLL CUDA (cublas/cudnn) ke dist\PrivateDictation\cuda_dlls...
 mkdir "dist\PrivateDictation\cuda_dlls" 2>nul
@@ -41,4 +49,13 @@ echo ========================================================
 echo SELESAI! File .exe ada di: dist\PrivateDictation\PrivateDictation.exe
 echo Kalau ada masalah, baca: dist\PrivateDictation\dictation.log
 echo ========================================================
-pause
+if not "%NO_PAUSE%"=="1" pause
+endlocal
+exit /b 0
+
+:build_fail
+echo.
+echo [ERROR] Build gagal! Backup data tetap aman di folder "_backup_data".
+if not "%NO_PAUSE%"=="1" pause
+endlocal
+exit /b 1

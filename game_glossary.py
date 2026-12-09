@@ -31,7 +31,7 @@ GAME_GLOSSARY_PACKS = {
         "aliases": {
             "gaca": "gacha", "gacah": "gacha", "gacha": "gacha",
             "soft piti": "soft pity", "hard piti": "hard pity",
-            "rate of": "rate off", "ret off": "rate off", "ret on": "rate on",
+            "ret off": "rate off", "ret on": "rate on",
             "rirol": "reroll", "rerol": "reroll",
             "hiperkeri": "hypercarry", "hyper carry": "hypercarry", "sub dps": "Sub-DPS",
             "hiler": "healer", "shilder": "shielder", "silder": "shielder",
@@ -49,7 +49,7 @@ GAME_GLOSSARY_PACKS = {
             "exp laner": "EXPlaner", "ex planer": "EXPlaner", "eksplainer": "EXPlaner",
             "klac": "clutch", "klatch": "clutch",
             "smurfing": "smurfing", "nerp": "nerf", "nerf": "nerf",
-            "stater": "stutter", "diskord": "Discord", "diskort": "Discord",
+            "diskord": "Discord", "diskort": "Discord",
             "tuic": "Twitch", "twich": "Twitch", "isport": "esports", "esport": "esports",
             "tierlist": "tier list", "tir lis": "tier list",
             "push reng": "push rank", "pus reng": "push rank", "push rank": "push rank",
@@ -121,7 +121,7 @@ GAME_GLOSSARY_PACKS = {
             "anaksa": "Anaxa", "hyasin": "Hyacine", "hiasin": "Hyacine",
             "saifer": "Cipher", "sifer": "Cipher",
             "painon": "Phainon", "fainon": "Phainon", "phaynon": "Phainon",
-            "hisilens": "Hysilens", "seridra": "Cerydra", "sairen": "Cyrene", "sirene": "Cyrene",
+            "hisilens": "Hysilens", "seridra": "Cerydra", "sairen": "Cyrene",
             "akeron": "Acheron", "aceron": "Acheron",
             "fireflai": "Firefly", "fairflai": "Firefly",
             "feisiao": "Feixiao", "feisyau": "Feixiao",
@@ -252,7 +252,7 @@ GAME_GLOSSARY_PACKS = {
         ],
         "aliases": {
             "monster hanter": "Monster Hunter", "monster hanter wails": "Monster Hunter Wilds",
-            "arkfeld": "Arkveld", "paliko": "Palico", "sekret": "Seikret",
+            "arkfeld": "Arkveld", "paliko": "Palico",
             "elden ring naitrein": "Elden Ring Nightreign", "malenia": "Malenia", "mesmer": "Messmer", "radan": "Radahn",
             "marfel rifals": "Marvel Rivals", "sailok": "Psylocke",
             "silksong": "Silksong", "heldaifers": "Helldivers",
@@ -322,7 +322,7 @@ _PROTECTED_COMMON_WORDS = frozenset((
     # Bahasa Inggris sehari-hari yang sering muncul di ucapan santai
     "about", "after", "again", "always", "because", "before", "better", "between", "bring", "build",
     "change", "check", "clean", "clear", "click", "close", "color", "could", "count", "create",
-    "default", "delete", "device", "different", "enter", "error", "every", "example", "false", "first",
+    "default", "delete", "device", "different", "enter", "error", "every", "example", "falling", "false", "first",
     "focus", "found", "frame", "front", "funny", "great", "group", "happy", "hello", "house", "image",
     "index", "input", "install", "issue", "later", "learn", "level", "light", "limit", "local", "logic",
     "magic", "maybe", "memory", "merge", "model", "money", "month", "morning", "mouse", "music", "never",
@@ -348,7 +348,7 @@ _PROTECTED_COMMON_WORDS = frozenset((
     "flawless", "thrifty", "defuse", "vengeance", "purify", "flicker", "retribution", "constellation",
     "convene", "echo", "rover", "ember", "horizon", "hush", "veto", "pelita", "fajar", "tiara", "biara",
     "juara", "muara", "segera", "saudara", "sementara", "tentara", "penjara", "menara", "wisata", "wanita",
-    "jelita", "derita", "berani", "pulau", "kamera",
+    "jelita", "derita", "berani", "pulau", "kamera", "stater", "sirene", "sekret",
 ))
 
 # Kata pendek/umum yang tidak boleh digabung menjadi bigram fuzzy
@@ -361,6 +361,7 @@ _NO_JOIN_WORDS = frozenset((
 
 _TOKEN_SPLIT_RE = re.compile(r"([A-Za-z][A-Za-z0-9'\-]*|[^A-Za-z]+)")
 _ALPHA_ONLY_RE = re.compile(r"[^a-z]")
+_NON_SIMPLE_TERM_RE = re.compile(r"[^A-Za-z0-9'\-]")
 
 
 def _phonetic_key(word, cadel=True):
@@ -457,9 +458,10 @@ def parse_custom_terms(raw):
         if not line:
             continue
         # Jika baris punya header kategori seperti "Genshin Impact (Natlan 2026): Mavuika, Citlali" -> ambil bagian sesudah ':'
+        # Jangan potong bila ':' ada di dalam daftar koma atau judul game tunggal ("Spider-Man: Miles Morales", "Cyberpunk 2077: Phantom Liberty")
         if ":" in line:
             head, tail = line.split(":", 1)
-            if tail.strip() and (
+            if "," not in head and "," in tail and tail.strip() and (
                 any(ch in head for ch in ("(", "&", "/", "–", "-"))
                 or any(d.isdigit() for d in head)
                 or len(head.split()) >= 3
@@ -542,12 +544,18 @@ class _CompiledGlossary:
             lo_term = term.lower()
             # Kapitalisasi eksak hanya untuk nama yang punya huruf kapital & tidak bertabrakan dengan kata biasa
             if any(c.isupper() for c in term) and lo_term not in _PROTECTED_COMMON_WORDS:
-                if " " in term:
+                if " " in term or _NON_SIMPLE_TERM_RE.search(term):
                     exact_multi[lo_term] = term
                 else:
                     self.exact_canon[lo_term] = term
-            # Indeks fuzzy fonetik untuk nama >= 5 huruf (1 kata atau multi-kata tanpa spasi)
-            if len(raw_clean) >= 5 and raw_clean not in _PROTECTED_COMMON_WORDS and lo_term not in _PROTECTED_COMMON_WORDS:
+            # Indeks fuzzy fonetik hanya untuk nama 1-kata tanpa spasi/angka (>= 5 huruf) agar "Helldivers 2" tidak jadi "Helldivers 2 2"
+            if (
+                " " not in term
+                and not any(ch.isdigit() for ch in term)
+                and len(raw_clean) >= 5
+                and raw_clean not in _PROTECTED_COMMON_WORDS
+                and lo_term not in _PROTECTED_COMMON_WORDS
+            ):
                 pk = _phonetic_key(raw_clean, cadel=cadel)
                 if len(pk) >= 4:
                     entry = (term, raw_clean, pk)
@@ -650,9 +658,19 @@ class _CompiledGlossary:
     def apply(self, text, fuzzy=True, cadel=True):
         if not text:
             return text
-        # 1. Terapkan alias eksak salah-dengar & kapitalisasi nama resmi multi-kata (2-3+ kata, selalu aktif walau fuzzy=False)
+        # 1. Terapkan alias eksak salah-dengar & kapitalisasi nama resmi multi-kata / bertanda-baca (selalu aktif walau fuzzy=False)
         if self.alias_pat is not None:
-            text = self.alias_pat.sub(lambda m: self.alias_map.get(m.group(0).lower(), m.group(0)), text)
+            def _sub_alias(m):
+                src = m.group(0)
+                dst = self.alias_map.get(src.lower(), src)
+                if dst.islower():
+                    if len(src) > 1 and src.isupper():
+                        return dst.upper()
+                    if src[:1].isupper():
+                        return dst[:1].upper() + dst[1:]
+                return dst
+
+            text = self.alias_pat.sub(_sub_alias, text)
         if self.exact_multi_pat is not None:
             text = self.exact_multi_pat.sub(lambda m: self.exact_multi_map.get(m.group(0).lower(), m.group(0)), text)
 
@@ -678,13 +696,6 @@ class _CompiledGlossary:
                     continue
                 if w1 in _PROTECTED_COMMON_WORDS and w2 in _PROTECTED_COMMON_WORDS:
                     continue
-                # Cek exact multi-word canon dulu (mis. "hu tao" -> "Hu Tao")
-                pair_space = f"{w1} {w2}"
-                if pair_space in self.exact_canon:
-                    parts[i1] = self.exact_canon[pair_space]
-                    parts[i1 + 1:i2 + 1] = [""] * (i2 - i1)
-                    used.add(i1); used.add(i2)
-                    continue
                 joined = _ALPHA_ONLY_RE.sub("", w1 + w2)
                 if len(joined) >= 6:
                     # Hanya cocokkan bigram bila panjang gabungan dekat dengan nama target (hindari gabung sembarangan)
@@ -696,21 +707,30 @@ class _CompiledGlossary:
                             parts[i1 + 1:i2 + 1] = [""] * (i2 - i1)
                             used.add(i1); used.add(i2)
 
-        # 3. Cek token tunggal (exact capitalization + fuzzy fonetik)
+        # 3. Cek token tunggal (exact capitalization + fuzzy fonetik, jaga akhiran posesif 's)
         for idx in word_idxs:
             if idx in used:
                 continue
             tok = parts[idx]
-            lo = tok.lower()
+            suffix = ""
+            base_tok = tok
+            if len(tok) > 3 and tok.lower().endswith("'s"):
+                base_tok, suffix = tok[:-2], tok[-2:]
+            lo = base_tok.lower()
             if lo in self.exact_canon:
-                parts[idx] = self.exact_canon[lo]
+                parts[idx] = self.exact_canon[lo] + suffix
                 continue
             if not fuzzy or lo in _PROTECTED_COMMON_WORDS:
                 continue
             raw_alpha = _ALPHA_ONLY_RE.sub("", lo)
             hit = self._best_fuzzy(raw_alpha, cadel=cadel)
             if hit:
-                parts[idx] = hit
+                if hit.islower():
+                    if len(base_tok) > 1 and base_tok.isupper():
+                        hit = hit.upper()
+                    elif base_tok[:1].isupper():
+                        hit = hit[:1].upper() + hit[1:]
+                parts[idx] = hit + suffix
 
         return "".join(parts)
 

@@ -1,9 +1,11 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 
 echo [1/2] Memeriksa hasil build di dist\PrivateDictation...
 if not exist "dist\PrivateDictation\PrivateDictation.exe" (
     echo Folder dist\PrivateDictation belum ada, menjalankan build_exe.bat dulu...
+    set "NO_PAUSE=1"
     call build_exe.bat
     if errorlevel 1 exit /b 1
 )

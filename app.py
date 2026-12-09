@@ -52,6 +52,9 @@ if os.name == "nt":
         _U32.GetForegroundWindow.argtypes = []
         _U32.GetForegroundWindow.restype = wintypes.HWND
 
+        _U32.GetParent.argtypes = [wintypes.HWND]
+        _U32.GetParent.restype = wintypes.HWND
+
         _U32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         _U32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
@@ -473,7 +476,7 @@ def _valid_hex_color(val, fallback):
 def _clamp_volume(val):
     try:
         return max(0, min(200, int(round(float(val)))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 100
 
 
@@ -485,24 +488,24 @@ def _valid_ns_mode(val):
 def _clamp_sensitivity(val):
     try:
         return max(-60, min(-10, int(round(float(val)))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return -45
 
 
 def _clamp_float(val, lo, hi, default):
     try:
         v = float(val)
-        if v != v:  # NaN
+        if v != v or v in (float("inf"), float("-inf")):  # NaN / inf
             return default
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _clamp_int(val, lo, hi, default):
     try:
         return max(lo, min(hi, int(round(float(val)))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -551,17 +554,21 @@ UI_THEMES = {
 
 
 def _set_win_dark_titlebar(win, dark):
-    """Ubah bilah judul Windows 10/11 mengikuti Dark Mode secara aman."""
+    """Ubah bilah judul Windows 10/11 mengikuti Dark Mode secara aman (64-bit HWND-safe)."""
     if os.name != "nt":
         return
     try:
+        from ctypes import wintypes
         win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        wid = win.winfo_id()
+        hwnd = (_U32.GetParent(wid) if _U32 is not None else 0) or wid
         val = ctypes.c_int(1 if dark else 0)
         dwm = ctypes.WinDLL("dwmapi")
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
             res = dwm.DwmSetWindowAttribute(
-                ctypes.c_void_p(hwnd), ctypes.c_uint(attr), ctypes.byref(val), ctypes.sizeof(val)
+                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
             )
             if res == 0:
                 break
@@ -626,6 +633,8 @@ def apply_ui_theme(win, dark, accent="#5865F2"):
         fieldbackground=pal["input_bg"],
         foreground=pal["input_fg"],
         insertcolor=pal["input_fg"],
+        selectbackground=acc,
+        selectforeground="#FFFFFF",
         bordercolor=pal["border"],
         font=base_font,
     )
@@ -651,6 +660,9 @@ def apply_ui_theme(win, dark, accent="#5865F2"):
         fieldbackground=pal["input_bg"],
         background=pal["btn_bg"],
         foreground=pal["input_fg"],
+        insertcolor=pal["input_fg"],
+        selectbackground=acc,
+        selectforeground="#FFFFFF",
         arrowcolor=pal["fg"],
         bordercolor=pal["border"],
         font=base_font,
@@ -670,6 +682,26 @@ def apply_ui_theme(win, dark, accent="#5865F2"):
         win.option_add("*TCombobox*Listbox.selectBackground", acc)
         win.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
         win.option_add("*TCombobox*Listbox.font", base_font)
+        # Re-theme popdown Listbox pada Combobox yang sudah pernah dibuka sebelumnya
+        stack = [win]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ttk.Combobox):
+                try:
+                    pop = cur.tk.call("ttk::combobox::PopdownWindow", str(cur))
+                    cur.tk.call(
+                        f"{pop}.f.l", "configure",
+                        "-background", pal["input_bg"],
+                        "-foreground", pal["input_fg"],
+                        "-selectbackground", acc,
+                        "-selectforeground", "#FFFFFF",
+                    )
+                except Exception:
+                    pass
+            try:
+                stack.extend(cur.winfo_children())
+            except Exception:
+                pass
     except Exception:
         pass
     _set_win_dark_titlebar(win, dark)
@@ -731,11 +763,11 @@ def extract_articulation_corrections(res, existing_kamus=None):
             target_val = tw.lower()
         else:
             target_val = tw
-        # Cegah aturan siklus bolak-balik (mis. 'gak'->'enggak' sekaligus 'enggak'->'gak')
+        # Cegah aturan siklus bolak-balik & jangan pernah menimpa aturan manual yang sudah ada / kunci duplikat
         t_low = target_val.lower()
         if t_low in existing or t_low in learned:
             continue
-        if existing.get(h_key) == target_val or learned.get(h_key) == target_val:
+        if h_key in existing or h_key in learned:
             continue
         learned[h_key] = target_val
         learned_vals.add(t_low)
@@ -811,8 +843,8 @@ def analyze_audio_clarity(audio_clean, raw_peak=None, sr=TARGET_SR):
 
 def evaluate_articulation(target_text, heard_text, duration_s=0.0, audio_clean=None, raw_peak=None):
     """Bandingkan teks target vs hasil dengar Whisper: kembalikan skor (0-100), diff kata, WPM, & diagnostik mic."""
-    t_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", target_text or "") if w]
-    h_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", heard_text or "") if w]
+    t_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", target_text or "") if _norm(w)]
+    h_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", heard_text or "") if _norm(w)]
     t_norm = [_norm(w) for w in t_raw]
     h_norm = [_norm(w) for w in h_raw]
 
@@ -909,6 +941,12 @@ def load_config():
         for key in ("hallucination_phrases", "blocked_apps", "paste_apps"):
             if not isinstance(merged.get(key), list):
                 merged[key] = list(DEFAULT_CONFIG[key])
+            else:
+                merged[key] = [str(x).strip() for x in merged[key] if isinstance(x, (str, int, float)) and str(x).strip()]
+        if not isinstance(merged.get("whisper_model"), str) or not merged["whisper_model"].strip():
+            merged["whisper_model"] = DEFAULT_CONFIG["whisper_model"]
+        else:
+            merged["whisper_model"] = merged["whisper_model"].strip()
         if merged.get("perf_profile") not in PRESETS:
             merged["perf_profile"] = "seimbang"
         merged["input_volume"] = _clamp_volume(merged.get("input_volume", 100))
@@ -950,16 +988,38 @@ def load_config():
 
 def save_config(cfg):
     with _CFG_LOCK:
-        snap = json.dumps(cfg, indent=2, ensure_ascii=False)
+        # Snapshot aman agar perubahan dict dari thread lain tidak menimbulkan RuntimeError
+        for _attempt in range(3):
+            try:
+                snap = json.dumps(cfg, indent=2, ensure_ascii=False)
+                break
+            except RuntimeError:
+                time.sleep(0.01)
+        else:
+            snap = json.dumps(dict(cfg), indent=2, ensure_ascii=False)
         dir_name = os.path.dirname(CONFIG_PATH) or "."
         fd, tmp_path = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=dir_name)
+        fd_owned = True
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd_owned = False
                 f.write(snap)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, CONFIG_PATH)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, CONFIG_PATH)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.03)
         except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_path)
             except OSError:
@@ -1151,10 +1211,14 @@ def apply_kamus(text, kamus):
     global _KAMUS_CACHE
     if not text or not kamus:
         return text
+    try:
+        items_snap = list(kamus.items())
+    except RuntimeError:
+        items_snap = list(dict(kamus).items())
     sig = tuple(
         sorted(
             (str(k).strip().lower(), str(v).strip())
-            for k, v in kamus.items()
+            for k, v in items_snap
             if str(k).strip()
             and str(v).strip()
             and str(k).strip().lower() != str(v).strip()
@@ -1163,18 +1227,20 @@ def apply_kamus(text, kamus):
     )
     if not sig:
         return text
-    if _KAMUS_CACHE[0] != sig:
+    cache = _KAMUS_CACHE
+    if cache[0] != sig:
         entries = dict(sig)
         keys = sorted(entries.keys(), key=len, reverse=True)
         pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)", flags=re.IGNORECASE)
-        _KAMUS_CACHE = (sig, entries, pat)
-    _, entries, pat = _KAMUS_CACHE
+        cache = (sig, entries, pat)
+        _KAMUS_CACHE = cache
+    _, entries, pat = cache
 
     def _sub(m):
         src = m.group(0)
         dst = entries.get(src.lower(), src)
         if dst.islower():
-            if src.isupper():
+            if len(src) > 1 and src.isupper():
                 return dst.upper()
             if src[:1].isupper():
                 return dst[:1].upper() + dst[1:]
@@ -1213,12 +1279,13 @@ def create_tray_icon(recording=False):
 
 
 class Resampler:
-    """Resampler streaming ringan (decimation rata-rata untuk kelipatan 16 kHz, linear untuk lainnya)."""
+    """Resampler streaming ringan (decimation rata-rata untuk kelipatan 16 kHz, anti-alias + linear untuk lainnya)."""
 
     def __init__(self, sr):
         self.sr, self.ratio = sr, sr / TARGET_SR
         self.factor = sr // TARGET_SR if sr > TARGET_SR and sr % TARGET_SR == 0 else 0
         self.buf, self.pos = np.zeros(0, dtype="float32"), 0.0
+        self._aa_tail = np.zeros(0, dtype="float32")
 
     def push(self, mono):
         if self.sr == TARGET_SR:
@@ -1234,7 +1301,19 @@ class Resampler:
             out = buf[:n].reshape(-1, self.factor).mean(axis=1).astype("float32")
             self.buf = buf[n:].copy() if n < len(buf) else np.zeros(0, dtype="float32")
             return out
-        self.buf = np.concatenate([self.buf, mono])
+        # Low-pass anti-aliasing ringan [0.25, 0.5, 0.25] untuk rasio non-kelipatan >1.25x (mis. mic 44.1 kHz)
+        x = mono
+        if self.ratio > 1.25 and len(x) >= 2:
+            if len(self._aa_tail) == 2:
+                ext = np.concatenate([self._aa_tail, x])
+                x = (0.25 * ext[:-2] + 0.50 * ext[1:-1] + 0.25 * ext[2:]).astype("float32")
+                self._aa_tail = ext[-2:].copy()
+            else:
+                self._aa_tail = mono[-2:].copy()
+                if len(mono) >= 3:
+                    mid = (0.25 * mono[:-2] + 0.50 * mono[1:-1] + 0.25 * mono[2:]).astype("float32")
+                    x = np.concatenate([mono[:1], mid, mono[-1:]]).astype("float32")
+        self.buf = np.concatenate([self.buf, x])
         if len(self.buf) - 1 < self.pos:
             return np.zeros(0, dtype="float32")
         n = int((len(self.buf) - 1 - self.pos) / self.ratio) + 1
@@ -1257,6 +1336,21 @@ _NS_PARAMS = {
     "standar": (1.4, 0.08, 0.92),  # (over_sub, gain_floor, dd_alpha): alami, ~-22 dB
     "kuat": (2.6, 0.02, 0.94),     # agresif ala Krisp untuk kipas/AC/keyboard bising, ~-34 dB
 }
+
+
+def _soft_limit(x, knee=0.80, ceiling=0.96):
+    """Soft-limiter kontinu C1: sinyal <= knee utuh 100%, di atas knee ditekan mulus ke ceiling tanpa klik/step."""
+    pk = _array_peak(x)
+    if pk <= knee:
+        return x
+    k = np.float32(knee)
+    head = np.float32(ceiling - knee)
+    inv_head = np.float32(1.0 / (ceiling - knee))
+    ax = np.abs(x)
+    over = ax > k
+    out = x.copy()
+    out[over] = np.sign(x[over]) * (k + head * np.tanh((ax[over] - k) * inv_head))
+    return out
 
 
 class VoiceProcessor:
@@ -1299,6 +1393,7 @@ class VoiceProcessor:
     def _reset_stft(self):
         self._in_buf = np.zeros(_STFT_HOP, dtype="float32")
         self._ola = np.zeros(_STFT_HOP, dtype="float32")
+        self._stft_primed = False
         self._noise_psd = None
         self._prev_clean_pwr = None
         self._init_frames = 0
@@ -1362,6 +1457,16 @@ class VoiceProcessor:
         n = len(block)
         if n == 0:
             return block
+        # Potongan sisa sangat pendek (<8 ms, mis. ekor 32 sampel saat NS=off) pakai state gate/AGC terakhir tanpa mengganggu timing
+        if n < (_STFT_HOP // 2):
+            out = block
+            if self._gate_env < 1.0:
+                if self._gate_env <= 0.0:
+                    return np.zeros(n, dtype="float32")
+                out = out * np.float32(self._gate_env)
+            if self.auto_gain and self.last_gate_open and abs(self._agc_gain - 1.0) > 1e-4:
+                out = out * np.float32(self._agc_gain)
+            return np.clip(_soft_limit(out), -1.0, 1.0)
         rms = float(np.sqrt(np.dot(block, block) / n))
         # Lacak lantai kebisingan untuk Auto Sensitivity (adaptif naik pelan bila noise ruangan naik)
         if rms < self._noise_rms:
@@ -1421,11 +1526,8 @@ class VoiceProcessor:
         elif self.auto_gain and not self.last_gate_open:
             self._agc_gain += 0.02 * (1.0 - self._agc_gain)
 
-        # Soft-limiter halus di atas 0.85 (pengganti hard-clipping ±1.0 agar gelombang suara tetap bersih)
-        pk = _array_peak(block)
-        if pk > 0.85:
-            block = (np.float32(0.85) * np.tanh(block * np.float32(1.0 / 0.85))).astype("float32")
-        return np.clip(block, -1.0, 1.0)
+        # Soft-limiter kontinu C1 di atas 0.80 -> maks 0.96 (tanpa step/klik & tanpa hard-clipping)
+        return np.clip(_soft_limit(block), -1.0, 1.0)
 
     def process(self, mono_16k):
         if len(mono_16k) == 0:
@@ -1439,10 +1541,8 @@ class VoiceProcessor:
             # Tetap proses per blok 256 sampel agar gate, AGC & soft-limiter halus tanpa hard-clipping
             if self.auto_sens and not self.auto_gain:
                 y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
-                pk = _array_peak(y)
-                if pk > 0.85:
-                    y = (np.float32(0.85) * np.tanh(y * np.float32(1.0 / 0.85))).astype("float32")
-                self.last_gate_open = pk >= 0.004
+                y = _soft_limit(y)
+                self.last_gate_open = _array_peak(y) >= 0.004
                 return np.clip(y, -1.0, 1.0)
             y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
             out = np.empty_like(y)
@@ -1461,27 +1561,52 @@ class VoiceProcessor:
         g_scale = np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else None
         for _ in range(n_frames):
             clean = self._denoise_frame(buf[pos:pos + _STFT_N])
+            pos += _STFT_HOP
+            if not self._stft_primed:
+                # Frame 0 hanyalah padding 256 nol awal -> buang output pemanasan agar 0 ms shift
+                self._stft_primed = True
+                continue
             if g_scale is not None:
                 clean = clean * g_scale
             outs.append(self._apply_gate_and_agc(clean))
-            pos += _STFT_HOP
         self._in_buf = buf[pos:].copy()
+        if not outs:
+            return np.zeros(0, dtype="float32")
         return outs[0] if len(outs) == 1 else np.concatenate(outs)
 
     def flush(self):
-        if self.ns_mode == "off" or len(self._in_buf) <= _STFT_HOP:
+        if self.ns_mode == "off":
+            return np.zeros(0, dtype="float32")
+        if not self._stft_primed and len(self._in_buf) <= _STFT_HOP:
             return np.zeros(0, dtype="float32")
         if self.gain <= 0.0:
             self._reset_stft()
             return np.zeros(0, dtype="float32")
+        g_scale = np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else None
+        outs = []
         rem = len(self._in_buf) - _STFT_HOP
-        pad = np.zeros(_STFT_N - len(self._in_buf), dtype="float32")
-        clean = self._denoise_frame(np.concatenate([self._in_buf, pad]))
-        if abs(self.gain - 1.0) >= 1e-4:
-            clean = clean * np.float32(self.gain)
-        out = self._apply_gate_and_agc(clean)[:rem]
+        f0 = np.concatenate([self._in_buf, np.zeros(_STFT_N - len(self._in_buf), dtype="float32")])
+        if not self._stft_primed:
+            self._denoise_frame(f0)
+            self._stft_primed = True
+            f1 = np.concatenate([f0[_STFT_HOP:], np.zeros(_STFT_HOP, dtype="float32")])
+            clean1 = self._denoise_frame(f1)
+            if g_scale is not None:
+                clean1 = clean1 * g_scale
+            outs.append(self._apply_gate_and_agc(clean1)[:rem])
+        else:
+            clean0 = self._denoise_frame(f0)
+            if g_scale is not None:
+                clean0 = clean0 * g_scale
+            outs.append(self._apply_gate_and_agc(clean0))
+            if rem > 0:
+                f1 = np.concatenate([f0[_STFT_HOP:], np.zeros(_STFT_HOP, dtype="float32")])
+                clean1 = self._denoise_frame(f1)
+                if g_scale is not None:
+                    clean1 = clean1 * g_scale
+                outs.append(self._apply_gate_and_agc(clean1)[:rem])
         self._reset_stft()
-        return out
+        return outs[0] if len(outs) == 1 else np.concatenate(outs)
 
     def process_all(self, mono_16k):
         self.reset()
@@ -1521,7 +1646,13 @@ def _seg_has_voice(seg, thr):
     thr2 = thr * thr
     fe = _frame_energy(seg)
     if len(fe):
-        return float(fe.max()) >= thr2
+        if float(fe.max()) >= thr2:
+            return True
+        # Periksa frame ekor terakhir bila panjang segmen bukan kelipatan 20ms (cegah kata pendek terbuang)
+        if len(seg) % FRAME != 0:
+            tail = seg[-FRAME:]
+            return float(np.dot(tail, tail) / FRAME) >= thr2
+        return False
     if len(seg) >= MIN_SHORT_WORD_SAMPLES:
         return float(np.dot(seg, seg) / len(seg)) >= thr2
     return False
@@ -1544,9 +1675,9 @@ BUILTIN_HALLUCINATIONS = (
     "like dan subscribe", "like comment subscribe", "like komen subscribe",
     "subscribe channel ini", "klik tombol subscribe",
     "subtitle oleh", "subtitel oleh", "subtitle by", "subtitles by",
-    "diterjemahkan oleh", "alih bahasa oleh", "amara org", "sumber youtube",
+    "diterjemahkan oleh", "alih bahasa oleh", "amara org", "amara.org", "sumber youtube",
     "thanks for watching", "thank you for watching", "please subscribe",
-    "don t forget to subscribe", "see you in the next video", "like and subscribe",
+    "don't forget to subscribe", "don t forget to subscribe", "see you in the next video", "like and subscribe",
 )
 # Frasa yang dibuang bila berdiri sendiri di audio lemah/hening atau menempel di ujung jeda sunyi
 STANDALONE_HALLUCINATIONS = frozenset((
@@ -1686,7 +1817,7 @@ def normalize_spelled_letters(text):
             if qualifies:
                 for idx, lt in zip(run, letters):
                     parts[idx] = lt
-        i = j if len(run) >= 2 else i + 1
+        i = j if (len(run) >= 2 and qualifies) else i + 1
     return "".join(parts)
 
 
@@ -1713,14 +1844,50 @@ def drop_unvoiced_words(words, buf, thr):
 def strip_hallucination(words, phrases, allow_standalone_drop=False):
     """Buang frasa halusinasi (di awal, tengah, maupun akhir) + efek suara [Musik]/(Tepuk tangan)."""
     global _HALLU_CACHE
-    words = [w for w in words if not _BRACKET_SFX_RE.match(w[2] or "")]
+    # Buang token tunggal maupun multi-token efek suara dalam kurung seperti "[Tepuk" + " tangan]"
+    cleaned_sfx = []
+    i = 0
+    n_w = len(words)
+    while i < n_w:
+        txt = words[i][2] or ""
+        if _BRACKET_SFX_RE.match(txt):
+            i += 1
+            continue
+        st = txt.lstrip()
+        if st and st[0] in "([{":
+            matched_span = 0
+            acc = st
+            for k in range(1, min(5, n_w - i)):
+                acc += words[i + k][2] or ""
+                if _BRACKET_SFX_RE.match(acc):
+                    matched_span = k + 1
+                    break
+            if matched_span:
+                i += matched_span
+                continue
+        cleaned_sfx.append(words[i])
+        i += 1
+    words = cleaned_sfx
     if not words:
         return words
-    combined = tuple(dict.fromkeys(list(BUILTIN_HALLUCINATIONS) + list(phrases or [])))
-    if _HALLU_CACHE[0] != combined:
-        parsed = [_WORD_RE.findall(ph.lower()) for ph in sorted(combined, key=len, reverse=True)]
-        _HALLU_CACHE = (combined, [p for p in parsed if p])
-    norm_phrases = _HALLU_CACHE[1]
+    combined = tuple(dict.fromkeys(list(BUILTIN_HALLUCINATIONS) + [str(p) for p in (phrases or []) if p]))
+    cache = _HALLU_CACHE
+    if cache[0] != combined:
+        parsed = []
+        seen_p = set()
+        for ph in sorted(combined, key=len, reverse=True):
+            # Cocokkan kedua bentuk tokenisasi: per-spasi _norm ("don't"->"dont", "amara.org"->"amaraorg") dan _WORD_RE
+            for cand in (
+                tuple(tok for part in ph.split() if (tok := _norm(part))),
+                tuple(_WORD_RE.findall(ph.lower())),
+            ):
+                if cand and cand not in seen_p:
+                    seen_p.add(cand)
+                    parsed.append(list(cand))
+        parsed.sort(key=len, reverse=True)
+        cache = (combined, parsed)
+        _HALLU_CACHE = cache
+    norm_phrases = cache[1]
     changed = True
     while changed and words:
         changed = False
@@ -1962,9 +2129,13 @@ class AudioIn:
         if st:
             try:
                 st.stop()
-                st.close()
             except Exception as e:
-                write_log(f"Gagal menutup stream: {e}")
+                write_log(f"Gagal menghentikan stream: {e}")
+            finally:
+                try:
+                    st.close()
+                except Exception as e:
+                    write_log(f"Gagal menutup stream: {e}")
 
     def report_processed_rms(self, rms):
         if rms > self._dsp_rms:
@@ -1999,6 +2170,7 @@ class LiveSession(threading.Thread):
         super().__init__(daemon=True)
         self.engine, self.audio_in, self.test_only = engine, audio_in, test_only
         self.stop_evt = threading.Event()
+        self.abandoned = threading.Event()
         self.res = Resampler(audio_in.rate)
         self.dsp = VoiceProcessor.from_cfg(engine.cfg)
         self.buf = np.zeros(0, dtype="float32")
@@ -2072,6 +2244,8 @@ class LiveSession(threading.Thread):
             # Pantau audio setiap ~60ms agar meter Input Level halus & antrean audio selalu kecil
             self.stop_evt.wait(0.06)
         try:  # putaran terakhir: ambil semua sisa (termasuk kata yang belum terkonfirmasi)
+            if self.abandoned.is_set():
+                return
             self._ingest()
             tail = self.dsp.flush()
             if len(tail):
@@ -2080,6 +2254,8 @@ class LiveSession(threading.Thread):
                     self.peak = p
                 self.total_samples += len(tail)
                 self.buf = np.concatenate([self.buf, tail]) if len(self.buf) else tail
+            if self.abandoned.is_set():
+                return
             if len(self.buf) >= int(0.3 * TARGET_SR):
                 self._step(final=True)
             elif self.prev_new:
@@ -2087,7 +2263,8 @@ class LiveSession(threading.Thread):
                 if cleaned:
                     self._commit(cleaned, emit=self._filter_commit(cleaned))
                 self.prev_new = []
-                self.engine.on_live_partial("", self.test_only)
+                if not self.abandoned.is_set():
+                    self.engine.on_live_partial("", self.test_only)
         except Exception:
             write_log("Live final error: " + traceback.format_exc())
         finally:
@@ -2123,14 +2300,16 @@ class LiveSession(threading.Thread):
                     self.last_len = len(self.buf)
                 return  # belum ada suara sungguhan (hanya hening / klik tombol) -> jangan beri kesempatan Whisper berhalusinasi
 
-        # Cek audio BELUM TERKONFIRMASI (lewati ~100ms ekor kata terakhir): kalau hening, jangan panggil Whisper!
+        # Cek audio BELUM TERKONFIRMASI: kalau hening, jangan panggil Whisper!
+        # Hormati min_voice_rms user (tanpa batas paksa 0.015) & longgarkan sedikit saat final agar kata pendek ujung tidak hilang
         commit_cut = min(len(self.buf), max(0, int((self.commit_end + (0.02 if self.committed else 0.0)) * TARGET_SR)))
-        probe_start = min(len(self.buf), int((self.commit_end + (0.10 if self.committed else 0.0)) * TARGET_SR))
+        probe_pad = (0.02 if final else 0.10) if self.committed else 0.0
+        probe_start = min(len(self.buf), int((self.commit_end + probe_pad) * TARGET_SR))
         uncommitted_audio = self.buf[commit_cut:]
         probe_audio = self.buf[probe_start:]
         uncommitted_has_voice = (
-            _array_peak(probe_audio) >= max(0.015, thr * 1.5)
-            and has_voice(probe_audio, thr, min_frames=4)
+            _array_peak(probe_audio) >= thr * 1.5
+            and has_voice(probe_audio, thr, min_frames=2 if final else 4)
         )
         # JANGAN pernah mem-bypass LocalAgreement-2!
         # Pastikan prev_new minimal mendapat 1x putaran konfirmasi Whisper dulu (cegah kata asli hilang bila GPU sempat lambat);
@@ -2144,7 +2323,8 @@ class LiveSession(threading.Thread):
                     self.commit_end = max(self.commit_end, last_w_end)
                     self.prev_new = []
                     self._prev_new_silent_checks = 0
-                    self.engine.on_live_partial("", self.test_only)
+                    if not self.abandoned.is_set():
+                        self.engine.on_live_partial("", self.test_only)
                     keep_tail = int(0.3 * TARGET_SR)
                     cut = max(min(len(self.buf), int((self.commit_end + 0.02) * TARGET_SR)), len(self.buf) - keep_tail)
                     self._trim_to(cut)
@@ -2170,18 +2350,20 @@ class LiveSession(threading.Thread):
                     self._maybe_trim()
             return  # tidak ada suara baru sesudah kata terkonfirmasi -> cegah halusinasi 'Terimakasih'/'Selamat menikmati' dll
 
+        # Bila 1 detik terakhir hening & satu-satunya suara sesudah commit_end hanyalah ekor vokal pendek (<= 0.22 dtk),
+        # cukup potong buffer tanpa memanggil Whisper; bila ada kata baru melampaui +0.22 dtk, tetap transkripsi!
         if (
             not final
             and not self.prev_new
+            and self.committed
             and len(self.buf) >= TARGET_SR
             and float(_frame_energy(self.buf[-TARGET_SR:]).max(initial=0.0)) < thr * thr
         ):
-            if self.committed:
+            after_decay = self.buf[min(len(self.buf), int((self.commit_end + 0.22) * TARGET_SR)):]
+            if not has_voice(after_decay, thr, min_frames=2):
                 cut = max(commit_cut, len(self.buf) - int(0.3 * TARGET_SR))
                 self._trim_to(cut)
-            else:
-                self._maybe_trim()
-            return  # 1 detik terakhir hening & tidak ada kata menunggu -> tak perlu decode
+                return
 
         cfg_beam = _clamp_int(cfg.get("live_beam", 2), 1, 8, 2)
         if cfg.get("cadel_mode", True) and cfg.get("perf_profile", "seimbang") != "hemat":
@@ -2218,15 +2400,21 @@ class LiveSession(threading.Thread):
                 else:
                     break
             self.prev_new = new[len(commit):]
+        if self.abandoned.is_set():
+            return
         if commit:
             self._commit(commit, emit=self._filter_commit(commit))
-        self.engine.on_live_partial("".join(w[2] for w in self.prev_new), self.test_only)
+        if not self.abandoned.is_set():
+            self.engine.on_live_partial("".join(w[2] for w in self.prev_new), self.test_only)
         self._maybe_trim()
 
     def _filter_commit(self, commit):
         """Pengaman terakhir sebelum mengetik: tolak halusinasi yang mustahil secara fisik & frasa halu lintas-step."""
-        avail = max(0.0, len(self.buf) / TARGET_SR - self.commit_end)  # detik audio yang belum dikonfirmasi
-        if len(commit) > int(avail * 6.0) + 3:  # >6 kata/detik = bukan ucapan manusia
+        span_dur = max(w[1] for w in commit) - min(w[0] for w in commit) if commit else 0.0
+        avail = max(0.0, len(self.buf) / TARGET_SR - self.commit_end, span_dur)
+        # Huruf ejaan 1-karakter ('A B C D E F G H') berbobot lebih kecil agar tidak terbuang sebagai 'halusinasi cepat'
+        eff_words = sum(0.35 if len(_norm(w[2])) <= 1 else 1.0 for w in commit)
+        if eff_words > avail * 6.0 + 3.5:
             write_log(f"Halusinasi dibuang: {len(commit)} kata dalam {avail:.1f}s")
             return []
         phrases = self.engine.cfg.get("hallucination_phrases", DEFAULT_HALLU)
@@ -2240,6 +2428,8 @@ class LiveSession(threading.Thread):
         return out
 
     def _commit(self, words, emit=None):
+        if self.abandoned.is_set():
+            return
         emit = words if emit is None else emit
         text = "".join(w[2] for w in emit)
         if text and text.strip():
@@ -2253,7 +2443,7 @@ class LiveSession(threading.Thread):
         if emit:
             self._recent_committed = (self._recent_committed + emit)[-8:]
         self.commit_end = max(self.commit_end, max(w[1] for w in words))
-        if text:
+        if text and not self.abandoned.is_set():
             self.all_text += text
             self.engine.on_live_commit(text, self.test_only)
 
@@ -2262,12 +2452,15 @@ class LiveSession(threading.Thread):
         if cut <= 0:
             return
         shift = cut / TARGET_SR
+        had_prev = bool(self.prev_new)
         if self.prev_new:
             self.prev_new = [
                 (max(0.0, w[0] - shift), max(0.0, w[1] - shift), w[2])
                 for w in self.prev_new
                 if w[1] > shift + 0.02
             ]
+        if had_prev and not self.prev_new and not self.abandoned.is_set():
+            self.engine.on_live_partial("", self.test_only)
         self.trim_idx = len(self.all_text)
         self.buf = self.buf[cut:].copy()  # .copy() melepas memori buffer lama seketika
         self.committed, self.commit_end, self.last_len = [], 0.0, len(self.buf)
@@ -2281,6 +2474,8 @@ class LiveSession(threading.Thread):
             if self.prev_new:
                 self._commit(self.prev_new, emit=self._filter_commit(self.prev_new))
                 self.prev_new = []
+                if not self.abandoned.is_set():
+                    self.engine.on_live_partial("", self.test_only)
                 cut = int((self.commit_end + 0.02) * TARGET_SR)
             else:
                 cut = max(int((self.commit_end + 0.02) * TARGET_SR), len(self.buf) - 3 * TARGET_SR)
@@ -2305,6 +2500,7 @@ class LlamaManager:
         self.ready = False
         self.lock = threading.Lock()
         self._http_local = threading.local()
+        self._http_sessions = []
 
     @property
     def http(self):
@@ -2313,6 +2509,8 @@ class LlamaManager:
             sess = _get_requests().Session()
             sess.trust_env = False  # jangan lewat proxy sistem; ini koneksi localhost
             self._http_local.session = sess
+            with self.lock:
+                self._http_sessions.append(sess)
         return sess
 
     def start(self, gguf_path):
@@ -2351,22 +2549,29 @@ class LlamaManager:
         # tunggu model selesai dimuat (di luar lock supaya stop() tidak tertahan)
         t0 = time.time()
         while time.time() - t0 < 180:
-            if proc.poll() is not None:
-                with self.lock:
-                    if self.proc is proc:
-                        self.proc = None
-                        self.current_model = None
-                        self.ready = False
-                write_log("llama-server berhenti sendiri (VRAM kurang / model tidak cocok?)")
-                return "failed"
             if self.proc is not proc:
                 return "superseded"
+            if proc.poll() is not None:
+                with self.lock:
+                    if self.proc is not proc:
+                        return "superseded"
+                    self.proc = None
+                    self.current_model = None
+                    self.ready = False
+                write_log("llama-server berhenti sendiri (VRAM kurang / model tidak cocok?)")
+                return "failed"
             try:
                 r = self.http.get(f"http://127.0.0.1:{LLAMA_PORT}/health", timeout=2)
                 if r.status_code == 200:
                     with self.lock:
                         if self.proc is not proc:
                             return "superseded"
+                        if proc.poll() is not None:
+                            self.proc = None
+                            self.current_model = None
+                            self.ready = False
+                            write_log("llama-server berhenti sendiri saat startup (port 8089 dipakai proses lain?)")
+                            return "failed"
                         self.ready = True
                     write_log("llama-server siap")
                     return "ok"
@@ -2381,18 +2586,36 @@ class LlamaManager:
 
     def _stop_unlocked(self):
         self.ready = False
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.proc = None
-        self.current_model = None
+        proc = self.proc
+        try:
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                except OSError:
+                    pass
+        finally:
+            self.proc = None
+            self.current_model = None
 
     def stop(self):
         with self.lock:
             self._stop_unlocked()
+            sessions, self._http_sessions = self._http_sessions, []
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 # ---------------- Widget bergaya Discord (Slider & Level Meter) ----------------
@@ -2703,6 +2926,9 @@ class DiscordToggle(tk.Canvas):
 
 # ---------------- Mesin dikte ----------------
 
+_UNSET = object()
+
+
 class DictationEngine:
     def __init__(self, root, cfg=None):
         self.root = root
@@ -2718,10 +2944,12 @@ class DictationEngine:
         self.kb = KeyController()
         self.listener = None
         self.tray = None
+        self._tray_lock = threading.Lock()
         self._tray_recording = None
         self._tray_title = None
         self._mic_name_cache = None
         self.settings_win = None
+        self._meter_after_id = None
         self.test_btn = None
         self.status_label = None
         self.mic_label = None
@@ -2747,6 +2975,7 @@ class DictationEngine:
         self._art_raw_peak = 0.0
         self._art_auto_timer = None
         self._art_reset_ui_cb = None
+        self._sync_settings_cb = None
         self._last_toggle_req_ts = 0.0
         self._apply_theme_cb = None
         self.live_confirmed = ""
@@ -2768,6 +2997,7 @@ class DictationEngine:
         self._capture_suppress_up_vk = None
         self._capture_lock = threading.Lock()
         self._hotkey_suppressed = False
+        self._suppressed_hk_vk = None
         self._filter_active = False
         self._last_inj_log = 0.0
         self._dirty = False
@@ -2775,6 +3005,7 @@ class DictationEngine:
         self._fg_hwnd = 0
         self.type_lock = threading.Lock()
         self._audio_lock = threading.Lock()
+        self._audio_starting = False
         self._busy_lock = threading.Lock()
         self._busy_ops = 0
         self.ui_q = queue.Queue()
@@ -2902,23 +3133,30 @@ class DictationEngine:
 
     def _set_tray_status(self, status_text, recording=False):
         self.last_status = status_text
-        if self.tray:
+        tray = self.tray
+        if tray:
+            lock = getattr(self, "_tray_lock", None)
             try:
+                if lock:
+                    lock.acquire()
                 rec = bool(recording)
                 title = f"Private Dictation ({status_text})"[:127]
                 changed = False
                 if self._tray_recording is not rec:
-                    self.tray.icon = create_tray_icon(recording=rec)
+                    tray.icon = create_tray_icon(recording=rec)
                     self._tray_recording = rec
                     changed = True
                 if self._tray_title != title:
-                    self.tray.title = title
+                    tray.title = title
                     self._tray_title = title
                     changed = True
                 if changed:
-                    self.tray.update_menu()
+                    tray.update_menu()
             except Exception:
                 pass
+            finally:
+                if lock:
+                    lock.release()
         if self.settings_win is not None:
             self.ui(self._update_ui_status)
 
@@ -2999,21 +3237,38 @@ class DictationEngine:
             self.kb.release(_VK_V)
 
     def _send_text(self, text, restore_clipboard=False):
+        """Kirim teks ke jendela aktif dan kembalikan teks yang benar-benar berhasil dikirim."""
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if self._use_paste():
             old = _clip_paste() if restore_clipboard else None
+            if (
+                not restore_clipboard
+                and not self._clip_touched
+                and getattr(self, "_clip_backup", None) is None
+                and self.cfg.get("restore_clipboard", True)
+            ):
+                self._clip_backup = _clip_paste()
             if _clip_copy(text):
                 self._clip_touched = True
                 time.sleep(0.05)
-                self._press_ctrl_v()
+                self._is_typing = True
+                try:
+                    self._press_ctrl_v()
+                finally:
+                    self._is_typing = False
                 time.sleep(0.15)
                 if restore_clipboard and old is not None:
                     time.sleep(0.3)
                     _clip_copy(old)
-            return
+                return text
+            return ""
+        self._is_typing = True
         try:
             self.kb.type(text)
+            return text
         except Exception as e:
+            self._is_typing = False
+            typed_prefix = ""
             rem = text
             if (
                 isinstance(e, self.kb.InvalidCharacterException)
@@ -3021,17 +3276,33 @@ class DictationEngine:
                 and isinstance(e.args[0], int)
                 and 0 <= e.args[0] < len(text)
             ):
+                typed_prefix = text[:e.args[0]]
                 rem = text[e.args[0]:]
             write_log(f"Ketik langsung gagal ({e}); pakai paste")
             old = _clip_paste() if restore_clipboard else None
+            if (
+                not restore_clipboard
+                and not self._clip_touched
+                and getattr(self, "_clip_backup", None) is None
+                and self.cfg.get("restore_clipboard", True)
+            ):
+                self._clip_backup = _clip_paste()
             if rem and _clip_copy(rem):
                 self._clip_touched = True
                 time.sleep(0.05)
-                self._press_ctrl_v()
+                self._is_typing = True
+                try:
+                    self._press_ctrl_v()
+                finally:
+                    self._is_typing = False
                 time.sleep(0.12)
                 if restore_clipboard and old is not None:
                     time.sleep(0.3)
                     _clip_copy(old)
+                return typed_prefix + rem
+            return typed_prefix
+        finally:
+            self._is_typing = False
 
     def _emit(self, text):
         if self._typing_blocked():
@@ -3053,20 +3324,23 @@ class DictationEngine:
                 self._prime_clicks()
             elif cur_hwnd != self._fg_hwnd:
                 self._dirty = True
-            self._is_typing = True
-            self._last_typed = time.time()  # tandai: event keyboard berikut adalah ketikan kita sendiri
+            self._interacted = False
+            self._last_typed = time.time()
+            emitted = ""
             try:
-                self._send_text(text)
+                emitted = self._send_text(text)
             finally:
                 self._last_typed = time.time()
                 self._last_typed_hwnd = cur_hwnd
-                self._interacted = False
                 self._is_typing = False
-            self.session_typed += text
+                self._prime_clicks()
+            if emitted:
+                self.session_typed += emitted
 
-    def _finalize_clipboard(self, token, raw):
+    def _finalize_clipboard(self, token, raw, busy_acquired=False):
         """Mode tanpa-ketik: rapikan (bila AI aktif) lalu salin ke clipboard. Tidak ada tombol yang ditekan."""
-        self._begin_busy()
+        if not busy_acquired:
+            self._begin_busy()
         try:
             if token == self._polish_token and not self.session:
                 self._set_tray_status("Menyalin ke clipboard...")
@@ -3076,11 +3350,14 @@ class DictationEngine:
                 else self._clean_text(raw).strip()
             )
             if text and token == self._polish_token and not self.session:
-                _clip_copy(text)
+                copied = _clip_copy(text)
                 self.live_confirmed, self.live_tentative = text, ""
                 if self.settings_win is not None:
                     self.ui(self._render_live)
-                self._notify("Teks disalin ke clipboard. Tekan Ctrl+V untuk menempel.")
+                if copied:
+                    self._notify("Teks disalin ke clipboard. Tekan Ctrl+V untuk menempel.")
+                else:
+                    self._notify("Gagal menyalin ke clipboard (sedang dipakai aplikasi lain).")
         except Exception:
             write_log("Salin clipboard error: " + traceback.format_exc())
         finally:
@@ -3090,9 +3367,10 @@ class DictationEngine:
                 self._set_watching(False)
                 self._set_tray_status(self._ready_text())
 
-    def _polish_replace(self, token, raw, typed, hwnd, test_only):
+    def _polish_replace(self, token, raw, typed, hwnd, test_only, busy_acquired=False):
         """Setelah live selesai: AI merapikan teks, lalu mengganti teks yang sudah diketik (dengan pengaman)."""
-        self._begin_busy()
+        if not busy_acquired:
+            self._begin_busy()
         try:
             if token != self._polish_token or self.session:
                 return
@@ -3124,15 +3402,27 @@ class DictationEngine:
                     return
                 self._is_typing = True
                 self._last_typed = time.time()
+                aborted = False
                 try:
-                    for _ in range(bs_count):
+                    for i_bs in range(bs_count):
+                        if (i_bs & 15) == 0 and (self._dirty or _fg_window() != hwnd or token != self._polish_token):
+                            aborted = True
+                            write_log("Poles AI dihentikan di tengah jalan: jendela/kursor berubah")
+                            break
                         self.kb.tap(Key.backspace)
                         time.sleep(0.002)
-                    self._send_text(polished, restore_clipboard=bool(self.cfg.get("restore_clipboard", True)))
+                    if not aborted and not self._dirty and _fg_window() == hwnd and token == self._polish_token:
+                        self._send_text(polished, restore_clipboard=bool(self.cfg.get("restore_clipboard", True)))
+                    elif not aborted:
+                        aborted = True
+                        write_log("Poles AI dibatalkan tepat sebelum tempel: jendela/kursor berubah")
                 finally:
                     self._last_typed = time.time()
                     self._last_typed_hwnd = hwnd
                     self._is_typing = False
+                    self._prime_clicks()
+                if aborted:
+                    return
             self.live_confirmed = polished.strip()
             if self.settings_win is not None:
                 self.ui(self._render_live)
@@ -3157,7 +3447,11 @@ class DictationEngine:
     def _init_models(self):
         self._set_tray_status("Memuat Whisper...", recording=False)
         self._load_whisper()
+        if self._sleeping:
+            return
         self.apply_profile(self.cfg.get("active_profile", "whisper_only"))
+        if self._sleeping:
+            return
         if self.whisper:
             if not self.session:
                 self._set_tray_status(self._ready_text())
@@ -3181,10 +3475,10 @@ class DictationEngine:
     def sleep_models(self):
         """Bebaskan VRAM: unload Whisper + matikan llama-server. Bangun otomatis saat hotkey ditekan."""
         with self._wake_lock:
-            if self.session or self._sleeping or self._busy_ops > 0:
+            if self.session or self._sleeping or self._busy_ops > 0 or self._art_active:
                 return
             with self.whisper_lock:
-                if self.session or self._busy_ops > 0:
+                if self.session or self._busy_ops > 0 or self._art_active:
                     return
                 self._sleeping = True
                 self._unload_whisper_locked()
@@ -3217,10 +3511,11 @@ class DictationEngine:
         if self.session:
             self._notify("Selesaikan rekaman dulu, lalu coba lagi.")
             return
-        if self._sleeping:
-            return  # akan dimuat dengan pengaturan baru saat bangun
-        self._set_tray_status("Memuat ulang Whisper...")
-        self._load_whisper()
+        with self._wake_lock:
+            if self._sleeping:
+                return  # akan dimuat dengan pengaturan baru saat bangun
+            self._set_tray_status("Memuat ulang Whisper...")
+            self._load_whisper()
         if not self.session:
             self._set_tray_status(self._ready_text())
 
@@ -3232,6 +3527,7 @@ class DictationEngine:
                     mins > 0
                     and not self._sleeping
                     and not self.session
+                    and not self._art_active
                     and self._busy_ops == 0
                     and self.whisper is not None
                     and time.time() - self._last_activity > mins * 60
@@ -3452,16 +3748,27 @@ class DictationEngine:
         return self._run_whisper(fn)
 
     # ---- profil / mode / mic ----
+    def _notify_settings_sync(self):
+        cb = getattr(self, "_sync_settings_cb", None)
+        if cb is not None and self.settings_win is not None:
+            self.ui(cb)
+
     def apply_profile(self, profile):
         self.cfg["active_profile"] = profile
         save_config(self.cfg)
+        self._notify_settings_sync()
         if profile == "whisper_only":
             self.llama.stop()
         else:
-            path = self.cfg.get("models", {}).get(profile, "")
-            res = self.llama.start(path)
-            if res == "failed":
-                self._notify(f"Model {profile} gagal dijalankan (cek path .gguf / dictation.log).")
+            with self._wake_lock:
+                sleeping = self._sleeping
+            if not sleeping:
+                path = self.cfg.get("models", {}).get(profile, "")
+                res = self.llama.start(path)
+                if self._sleeping:
+                    self.llama.stop()
+                elif res == "failed":
+                    self._notify(f"Model {profile} gagal dijalankan (cek path .gguf / dictation.log).")
         if not self.session:
             self._set_tray_status(self._ready_text())
         else:
@@ -3470,11 +3777,13 @@ class DictationEngine:
     def set_writing_mode(self, mode):
         self.cfg["writing_mode"] = mode
         save_config(self.cfg)
+        self._notify_settings_sync()
         self._refresh_tray_menu()
 
     def set_live_mode(self, on):
         self.cfg["live_mode"] = bool(on)
         save_config(self.cfg)
+        self._notify_settings_sync()
         if not self.session:
             self._set_tray_status(self._ready_text())
 
@@ -3482,18 +3791,21 @@ class DictationEngine:
         self.cfg["output_mode"] = mode
         self._sync_hot_cfg()
         save_config(self.cfg)
+        self._notify_settings_sync()
         if not self.session:
             self._set_tray_status(self._ready_text())
 
     def set_ai_polish(self, on):
         self.cfg["live_ai_polish"] = bool(on)
         save_config(self.cfg)
+        self._notify_settings_sync()
         if not self.session:
             self._set_tray_status(self._ready_text())
 
     def set_game_glossary(self, on):
         self.cfg["game_glossary_enabled"] = bool(on)
         save_config(self.cfg)
+        self._notify_settings_sync()
         self._refresh_tray_menu()
 
     def set_input_device(self, dev):
@@ -3503,6 +3815,7 @@ class DictationEngine:
         self.cfg["input_device"] = {"name": dev["name"], "hostapi": dev["hostapi"]} if dev else None
         self._mic_name_cache = dev["name"] if dev else None
         save_config(self.cfg)
+        self._notify_settings_sync()
         write_log(f"Mic dipilih: {dev['label'] if dev else 'default Windows'}")
         if was_mon and self.start_mic_monitor():
             self.ui(
@@ -3599,7 +3912,12 @@ class DictationEngine:
             # Cegah siklus/rantai bolak-balik (mis. gak <-> enggak), sambil tetap mengizinkan aturan kapitalisasi (ai -> AI)
             if v_low != kk and (v_low in low_keys or kk in low_vals):
                 continue
-            if kamus.get(kk) != vv:
+            # Hapus varian kapitalisasi lama agar tidak ada kunci duplikat ('Kaltetia' vs 'kaltetia')
+            old_variants = [ek for ek in list(kamus.keys()) if str(ek).strip().lower() == kk and ek != kk]
+            changed = bool(old_variants) or kamus.get(kk) != vv
+            if changed:
+                for ek in old_variants:
+                    kamus.pop(ek, None)
                 kamus[kk] = vv
                 low_keys.add(kk)
                 low_vals.add(v_low)
@@ -3609,7 +3927,7 @@ class DictationEngine:
             write_log(f"Pelatihan artikulasi diterapkan ke Kamus: +{len(added)} pola")
         return added
 
-    def start_articulation_rec(self, dev_cfg=None):
+    def start_articulation_rec(self, dev_cfg=_UNSET):
         """Mulai rekam pendek untuk Cek Artikulasi & Kejernihan Mic lewat pipeline DSP yang sama dengan dikte asli."""
         if self.recording or self._art_active:
             return False, "Sedang merekam — hentikan rekaman terlebih dahulu."
@@ -3619,9 +3937,10 @@ class DictationEngine:
         if not self._audio_lock.acquire(blocking=False):
             return False, "Mikrofon sedang dipakai proses lain."
         try:
-            if self.recording or self._art_active:
+            if self.recording or self._art_active or getattr(self, "_audio_starting", False):
                 return False, "Sedang merekam."
-            idx = resolve_input_device(dev_cfg if dev_cfg is not None else self.cfg.get("input_device"))
+            target_dev = self.cfg.get("input_device") if dev_cfg is _UNSET else dev_cfg
+            idx = resolve_input_device(target_dev)
             dsp = VoiceProcessor.from_cfg(self.cfg)
             res_holder = {"res": None}
             self._art_chunks = []
@@ -3670,17 +3989,22 @@ class DictationEngine:
             was_active = self._art_active
             st, self._art_stream = self._art_stream, None
             self._art_active = False
+            # Hentikan stream DULU sebelum menguras chunks & mereset RMS agar callback PortAudio tidak menulis sisa
+            if st is not None:
+                try:
+                    st.stop()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        st.close()
+                    except Exception:
+                        pass
             self._art_rms = 0.0
             chunks, self._art_chunks = self._art_chunks, []
             rate = self._art_rate
             raw_peak = self._art_raw_peak
             dur = max(0.0, time.time() - self._art_t0) if self._art_t0 else 0.0
-            if st is not None:
-                try:
-                    st.stop()
-                    st.close()
-                except Exception:
-                    pass
         if reset_ui and was_active:
             cb = getattr(self, "_art_reset_ui_cb", None)
             if cb is not None and self.settings_win is not None:
@@ -3689,11 +4013,12 @@ class DictationEngine:
 
     def stop_and_eval_articulation(self, target_text):
         """Hentikan rekaman Cek Artikulasi, proses lewat DSP + Whisper + Koreksi, lalu kembalikan hasil penilaian."""
-        chunks, rate, raw_peak, dur = self.stop_articulation_rec(reset_ui=False)
-        if not chunks:
-            return evaluate_articulation(target_text, "", duration_s=dur, audio_clean=None, raw_peak=0.0)
+        # Tandai busy SEBELUM stop_articulation_rec agar sleep_models() tidak sempat melepas Whisper di celah waktu
         self._begin_busy()
         try:
+            chunks, rate, raw_peak, dur = self.stop_articulation_rec(reset_ui=False)
+            if not chunks:
+                return evaluate_articulation(target_text, "", duration_s=dur, audio_clean=None, raw_peak=0.0)
             audio = VoiceProcessor.from_cfg(self.cfg).process_all(to_mono_16k(chunks, rate))
             del chunks
             actual_dur = len(audio) / TARGET_SR if len(audio) else dur
@@ -3709,16 +4034,18 @@ class DictationEngine:
             self._end_busy()
             self._touch()
 
-    def start_mic_monitor(self, dev_cfg=None):
+    def start_mic_monitor(self, dev_cfg=_UNSET):
         """Pantau mic real-time lewat VoiceProcessor agar user bisa lihat efek Noise Suppression di Input Level."""
         if self.recording or self._mon_active:
             return False
+        self.stop_articulation_rec()
         if not self._audio_lock.acquire(blocking=False):
             return False
         try:
-            if self.recording or self._mon_active:
+            if self.recording or self._mon_active or self._art_active or getattr(self, "_audio_starting", False):
                 return False
-            idx = resolve_input_device(dev_cfg if dev_cfg is not None else self.cfg.get("input_device"))
+            target_dev = self.cfg.get("input_device") if dev_cfg is _UNSET else dev_cfg
+            idx = resolve_input_device(target_dev)
             dsp = VoiceProcessor.from_cfg(self.cfg)
             res_holder = {"res": None}
 
@@ -3757,13 +4084,17 @@ class DictationEngine:
         with self._audio_lock:
             st, self._mon_stream = self._mon_stream, None
             self._mon_active = False
-            self._mon_rms = 0.0
             if st is not None:
                 try:
                     st.stop()
-                    st.close()
                 except Exception:
                     pass
+                finally:
+                    try:
+                        st.close()
+                    except Exception:
+                        pass
+            self._mon_rms = 0.0
         if self._mon_btn is not None:
             self.ui(
                 lambda: (
@@ -3782,13 +4113,15 @@ class DictationEngine:
         if not self._audio_lock.acquire(blocking=False):
             return
         try:
-            if self.recording:
+            if self.recording or self._mon_active or self._art_active or getattr(self, "_audio_starting", False):
                 return
             sd._terminate()
             sd._initialize()
             _STREAM_CACHE.clear()
             _invalidate_audio_cache()
             self._mic_name_cache = None
+            list_input_devices(refresh=True)
+            default_mic_label(refresh=True)
         except Exception as e:
             write_log(f"Refresh perangkat audio gagal: {e}")
         finally:
@@ -3853,11 +4186,18 @@ class DictationEngine:
             self._audio_lock.release()
 
     def _refresh_tray_menu(self):
-        if self.tray:
+        tray = self.tray
+        if tray:
+            lock = getattr(self, "_tray_lock", None)
             try:
-                self.tray.update_menu()
+                if lock:
+                    lock.acquire()
+                tray.update_menu()
             except Exception:
                 pass
+            finally:
+                if lock:
+                    lock.release()
 
     # ---- controller: SEMUA start/stop lewat satu thread, berurutan (anti-race) ----
     def request(self, *cmd):
@@ -3873,8 +4213,10 @@ class DictationEngine:
         self.request("toggle")
 
     def _controller(self):
-        while True:
+        while not self._stop_evt.is_set():
             cmd = self.cmd_q.get()
+            if self._stop_evt.is_set() or not cmd or cmd[0] == "_quit":
+                break
             try:
                 if cmd[0] == "start":
                     self._do_start(False)
@@ -3888,6 +4230,8 @@ class DictationEngine:
                     if self.session and self.session.test_only:
                         self._do_stop()
                         self._do_start(True)
+                elif cmd[0] == "reload_whisper":
+                    threading.Thread(target=self.reload_whisper, daemon=True).start()
             except Exception:
                 write_log("Controller error: " + traceback.format_exc())
                 self.session = None
@@ -3906,40 +4250,59 @@ class DictationEngine:
         self.stop_mic_monitor()
         self.stop_articulation_rec()
         audio = AudioIn()
-        try:
-            with self._audio_lock:
+        with self._audio_lock:
+            self._audio_starting = True
+            try:
                 audio.start(resolve_input_device(self.cfg.get("input_device")))
-        except Exception as e:
-            write_log(f"Gagal membuka mikrofon: {e}")
-            self._set_tray_status("Mic bermasalah")
-            self._notify("Mikrofon gagal dibuka. Cek izin mic Windows / pilih mic lain.")
-            return
-        live = test_only or self.cfg.get("live_mode", True)
-        self.live_confirmed, self.live_tentative = "", ""
-        if self.settings_win is not None:
-            self.ui(self._render_live)
-        self._first_emit = True
-        self._polish_token += 1  # batalkan poles AI yang masih berjalan
-        self._dirty = False
-        self._held = ""
-        self.session_typed = ""
-        self._fg_hwnd = _fg_window()
-        self._prime_clicks()
-        self._set_watching(True)
-        self._clip_touched = False
-        self._clip_backup = None
-        if (
-            live
-            and not test_only
-            and self.cfg.get("restore_clipboard", True)
-            and self.cfg.get("output_mode", "type") != "clipboard"
-            and self.cfg.get("output_method", "auto") != "type"
-        ):
-            self._clip_backup = _clip_paste()
-        worker = LiveSession(self, audio, test_only) if live else None
-        self.session = _Sess(audio, worker, test_only)
-        if worker:
-            worker.start()
+            except Exception as e:
+                self._audio_starting = False
+                write_log(f"Gagal membuka mikrofon: {e}")
+                self._set_tray_status("Mic bermasalah")
+                self._notify("Mikrofon gagal dibuka. Cek izin mic Windows / pilih mic lain.")
+                return
+        try:
+            # Deteksi klik mouse yang terjadi DI ANTARA dua dikte agar tidak menambahkan spasi awal di kolom baru
+            if _U32 is not None and not self._interacted:
+                try:
+                    for vk in (1, 2, 4, 5, 6):
+                        if _U32.GetAsyncKeyState(vk) & 0x8001:
+                            self._interacted = True
+                            break
+                except Exception:
+                    pass
+            live = test_only or self.cfg.get("live_mode", True)
+            self.live_confirmed, self.live_tentative = "", ""
+            if self.settings_win is not None:
+                self.ui(self._render_live)
+            self._first_emit = True
+            self._polish_token += 1  # batalkan poles AI yang masih berjalan
+            self._dirty = False
+            self._held = ""
+            self.session_typed = ""
+            self._fg_hwnd = _fg_window()
+            self._prime_clicks()
+            self._set_watching(True)
+            self._clip_touched = False
+            self._clip_backup = None
+            if (
+                live
+                and not test_only
+                and self.cfg.get("restore_clipboard", True)
+                and self.cfg.get("output_mode", "type") != "clipboard"
+            ):
+                self._clip_backup = _clip_paste()
+            worker = LiveSession(self, audio, test_only) if live else None
+            self.session = _Sess(audio, worker, test_only)
+            with self._audio_lock:
+                self._audio_starting = False
+            if worker:
+                worker.start()
+        except Exception:
+            with self._audio_lock:
+                self._audio_starting = False
+                audio.stop()
+            self.session = None
+            raise
         write_log(
             f"Mulai rekam ({'live' if live else 'batch'}{', tes' if test_only else ''}): "
             f"mic='{audio.name}', {audio.rate}Hz"
@@ -3958,9 +4321,12 @@ class DictationEngine:
             sess.live.stop_evt.set()
             sess.live.join(timeout=30)
             still_alive = sess.live.is_alive()
-            self.session = None
             if still_alive:
+                sess.live.abandoned.set()
+                self.session = None
                 write_log("LiveSession belum selesai setelah 30 detik; membatalkan pasca-proses")
+                if self._clip_touched and self._clip_backup is not None:
+                    _clip_copy(self._clip_backup)
                 self._clip_backup = None
                 self._clip_touched = False
                 self._held = ""
@@ -3988,40 +4354,45 @@ class DictationEngine:
                     self._notify(f"Mic '{sess.audio.name}' menangkap SUNYI. Pilih mic lain / cek izin mic Windows.")
                 else:
                     self._notify("Suara masuk tapi tidak ada ucapan yang dikenali.")
-            self._set_tray_status(self._ready_text())
-            pending = False
+            pending_job = None
             if lv.all_text.strip():
                 if not sess.test_only and held:
-                    pending = True
-                    threading.Thread(
-                        target=self._finalize_clipboard,
-                        args=(self._polish_token, lv.all_text),
-                        daemon=True,
-                    ).start()
+                    pending_job = ("clip", (self._polish_token, lv.all_text, True))
                 elif self.llama.ready and (sess.test_only or (self._polish_enabled() and self.session_typed)):
-                    pending = True
-                    threading.Thread(
-                        target=self._polish_replace,
-                        daemon=True,
-                        args=(
-                            self._polish_token,
-                            lv.all_text,
-                            self.session_typed,
-                            self._fg_hwnd,
-                            sess.test_only,
-                        ),
-                    ).start()
-            if not pending:
+                    pending_job = (
+                        "polish",
+                        (self._polish_token, lv.all_text, self.session_typed, self._fg_hwnd, sess.test_only, True),
+                    )
+            if pending_job is not None:
+                # Tandai busy SEBELUM melepas self.session agar idle sleep tidak mematikan llama-server di celah waktu
+                self._begin_busy()
+            self.session = None
+            self._set_tray_status(self._ready_text())
+            if pending_job is not None:
+                try:
+                    if pending_job[0] == "clip":
+                        threading.Thread(target=self._finalize_clipboard, args=pending_job[1], daemon=True).start()
+                    else:
+                        threading.Thread(target=self._polish_replace, args=pending_job[1], daemon=True).start()
+                except Exception:
+                    self._end_busy()
+                    self._set_watching(False)
+            else:
                 self._set_watching(False)  # tidak ada yang perlu dipantau lagi -> nol pekerjaan
         else:
+            chunks, rate, name = sess.audio.drain(), sess.audio.rate, sess.audio.name
+            self._begin_busy()
             self.session = None
             self._set_watching(False)
-            chunks, rate, name = sess.audio.drain(), sess.audio.rate, sess.audio.name
-            threading.Thread(target=self._process_batch, args=(chunks, rate, name), daemon=True).start()
+            try:
+                threading.Thread(target=self._process_batch, args=(chunks, rate, name, True), daemon=True).start()
+            except Exception:
+                self._end_busy()
 
     # ---- mode batch (tempel sekali setelah selesai, bisa pakai LLM) ----
-    def _process_batch(self, chunks, rate, name):
-        self._begin_busy()
+    def _process_batch(self, chunks, rate, name, busy_acquired=False):
+        if not busy_acquired:
+            self._begin_busy()
         try:
             if not chunks:
                 self._notify(f"Tidak ada audio masuk dari mic '{name}'.")
@@ -4055,8 +4426,10 @@ class DictationEngine:
                 if self.settings_win is not None:
                     self.ui(self._render_live)
             if self._typing_blocked():
-                _clip_copy(final_text)
-                self._notify("Teks disalin ke clipboard. Tekan Ctrl+V untuk menempel.")
+                if _clip_copy(final_text):
+                    self._notify("Teks disalin ke clipboard. Tekan Ctrl+V untuk menempel.")
+                else:
+                    self._notify("Gagal menyalin ke clipboard (sedang dipakai aplikasi lain).")
             else:
                 self.paste_at_cursor(final_text)
         except Exception as e:
@@ -4114,19 +4487,23 @@ class DictationEngine:
             old = _clip_paste() if self.cfg.get("restore_clipboard", True) else None
             if not _clip_copy(text):
                 return
-            self._is_typing = True
+            self._interacted = False
             self._last_typed = time.time()
             try:
                 time.sleep(0.08)
-                self._press_ctrl_v()
+                self._is_typing = True
+                try:
+                    self._press_ctrl_v()
+                finally:
+                    self._is_typing = False
                 if old is not None:
                     time.sleep(0.5)
                     _clip_copy(old)
             finally:
                 self._last_typed = time.time()
                 self._last_typed_hwnd = cur_hwnd
-                self._interacted = False
                 self._is_typing = False
+                self._prime_clicks()
 
     # ---- hotkey (1 tombol, bebas dipilih) ----
     def _hotkey_vk(self):
@@ -4136,7 +4513,7 @@ class DictationEngine:
         """Idempotent: aman dipanggil dari filter DAN dari callback pynput."""
         push = self._push_mode
         if pressed:
-            now = time.time()
+            now = time.monotonic()
             # Bila WM_KEYUP pernah hilang (mis. UAC / Lock Screen / jendela Admin), jangan biarkan hotkey macet
             if self._key_down and (now - self._last_hk_down_ts) <= 1.2:
                 self._last_hk_down_ts = now
@@ -4145,23 +4522,32 @@ class DictationEngine:
             self._last_hk_down_ts = now
             self.request("start" if push else "toggle")
         else:
+            was_down = self._key_down
             self._key_down = False
-            if push:
+            if push and was_down:
                 self.request("stop")
 
     def set_hotkey(self, spec):
+        was_down = self._key_down
+        was_push = self._push_mode
         self.cfg["hotkey"] = {"type": "key", "vk": int(spec["vk"]), "label": spec["label"]}
         self._key_down = False
         self._sync_hot_cfg()
+        if was_down and was_push:
+            self.request("stop")
         save_config(self.cfg)
         write_log(f"Hotkey diubah: {spec['label']} (vk={spec['vk']})")
         self._refresh_tray_menu()
 
     def set_hotkey_enabled(self, on):
+        was_down = self._key_down
+        was_push = self._push_mode
         self.cfg["hotkey_enabled"] = bool(on)
         self._sync_hot_cfg()
         save_config(self.cfg)
         self._key_down = False
+        if not self._hk_enabled and was_down and was_push:
+            self.request("stop")
         self._refresh_tray_menu()
 
     def begin_hotkey_capture(self, callback):
@@ -4169,6 +4555,7 @@ class DictationEngine:
         with self._capture_lock:
             self._capture = callback
             self._capture_id += 1
+            self._capture_suppress_up_vk = None
             cid = self._capture_id
         t = threading.Timer(10.0, lambda: self._finish_capture(None, cid))
         t.daemon = True
@@ -4178,6 +4565,7 @@ class DictationEngine:
         with self._capture_lock:
             self._capture = None
             self._capture_id += 1
+            self._capture_suppress_up_vk = None
 
     def _finish_capture(self, spec, cid=None):
         with self._capture_lock:
@@ -4201,12 +4589,13 @@ class DictationEngine:
                 if vk is not None:
                     self._finish_capture(None if vk == 0x1B else {"vk": vk, "label": vk_label(vk)})
                 return
+            if injected and self._is_typing:
+                return
             if vk is None or vk != self._hk_vk or not self._hk_enabled:
-                if not injected and not self._is_typing and (not self._interacted or (self._watching and not self._dirty)):
-                    if time.time() - self._last_typed > 0.3:
-                        self._interacted = True
-                        if self._watching and not self._dirty:
-                            self._dirty = True  # pengguna menekan tombol lain -> jangan ganti teks otomatis
+                if not injected and (not self._interacted or (self._watching and not self._dirty)):
+                    self._interacted = True
+                    if self._watching and not self._dirty:
+                        self._dirty = True  # pengguna menekan tombol lain -> jangan ganti teks otomatis
                 return
             if injected and self._hk_ignore_inj:
                 if time.time() - self._last_inj_log > 10:  # jangan banjiri log
@@ -4220,6 +4609,8 @@ class DictationEngine:
             self._hotkey_event(True)
 
         def on_release(key, injected=False):
+            if injected and self._is_typing:
+                return
             vk = _key_vk(key)
             if vk is None or vk != self._hk_vk or not self._hk_enabled:
                 return
@@ -4238,23 +4629,35 @@ class DictationEngine:
                     vk = data.vkCode
                     down = msg == 0x100 or msg == 0x104
                     injected = bool(data.flags & 0x12)  # 0x10/0x02 = dikirim program lain (makro)
-                    if not down and self._capture_suppress_up_vk is not None and vk == self._capture_suppress_up_vk:
-                        self._capture_suppress_up_vk = None
+                    if injected and self._is_typing:
+                        pass  # abaikan ketikan/paste/backspace sintetis milik engine sendiri
+                    elif self._capture_suppress_up_vk is not None and vk == self._capture_suppress_up_vk:
+                        # Telan auto-repeat WM_KEYDOWN & WM_KEYUP tombol yang baru ditangkap saat Ubah Hotkey
+                        if not down:
+                            self._capture_suppress_up_vk = None
                         suppress = True
                     elif self._capture is not None and not injected:
                         if down:
                             self._capture_suppress_up_vk = vk
                             self._finish_capture(None if vk == 0x1B else {"vk": vk, "label": vk_label(vk)})
+                            suppress = True  # hanya telan WM_KEYDOWN agar tombol yang sudah ditahan sebelumnya tidak macet
+                    elif not down and getattr(self, "_suppressed_hk_vk", None) is not None and vk == self._suppressed_hk_vk:
+                        self._suppressed_hk_vk = None
+                        self._hotkey_suppressed = False
                         suppress = True
+                        if vk == self._hk_vk and self._hk_enabled and (not injected or not self._hk_ignore_inj):
+                            self._hotkey_event(False)
                     elif vk == self._hk_vk and self._hk_enabled:
                         if not injected or not self._hk_ignore_inj:
                             self._hotkey_event(down)
                             if down:
                                 self._hotkey_suppressed = self._hk_suppress
+                                self._suppressed_hk_vk = vk if self._hotkey_suppressed else None
                                 suppress = self._hotkey_suppressed
                             else:
                                 suppress = self._hotkey_suppressed
                                 self._hotkey_suppressed = False
+                                self._suppressed_hk_vk = None
                         else:
                             if down and time.time() - self._last_inj_log > 10:
                                 self._last_inj_log = time.time()
@@ -4263,11 +4666,10 @@ class DictationEngine:
                                     args=("Hotkey dari program lain (makro/autoclicker) diabaikan",),
                                     daemon=True,
                                 ).start()
-                    elif down and not injected and not self._is_typing and (not self._interacted or (self._watching and not self._dirty)):
-                        if time.time() - self._last_typed > 0.3:
-                            self._interacted = True
-                            if self._watching and not self._dirty:
-                                self._dirty = True  # tombol lain ditekan -> jangan ganti teks otomatis
+                    elif down and not injected and (not self._interacted or (self._watching and not self._dirty)):
+                        self._interacted = True
+                        if self._watching and not self._dirty:
+                            self._dirty = True  # tombol fisik lain ditekan -> jangan ganti teks otomatis
             except Exception:
                 err = traceback.format_exc()
                 threading.Thread(target=write_log, args=("Filter hotkey error: " + err,), daemon=True).start()
@@ -4321,7 +4723,7 @@ class DictationEngine:
 
             return pystray.MenuItem(
                 label,
-                lambda icon, item: self.set_input_device(dev),
+                lambda icon, item, d=dev: threading.Thread(target=self.set_input_device, args=(d,), daemon=True).start(),
                 checked=is_checked,
                 radio=True,
             )
@@ -4331,7 +4733,10 @@ class DictationEngine:
             for d in list_input_devices():
                 yield mic_item(d["label"], d)
             yield pystray.Menu.SEPARATOR
-            yield pystray.MenuItem("Segarkan daftar mic", lambda icon, item: self.refresh_devices())
+            yield pystray.MenuItem(
+                "Segarkan daftar mic",
+                lambda icon, item: threading.Thread(target=self.refresh_devices, daemon=True).start(),
+            )
 
         return pystray.Menu(
             pystray.MenuItem(
@@ -4400,12 +4805,16 @@ class DictationEngine:
         )
 
     def start_tray(self):
-        self.tray = pystray.Icon(
-            "PrivateDictation",
-            create_tray_icon(False),
-            "Private Dictation (Memuat Whisper...)",
-            self._build_menu(),
-        )
+        init_title = f"Private Dictation ({self.last_status})"[:127]
+        with self._tray_lock:
+            self._tray_recording = False
+            self._tray_title = init_title
+            self.tray = pystray.Icon(
+                "PrivateDictation",
+                create_tray_icon(False),
+                init_title,
+                self._build_menu(),
+            )
         threading.Thread(target=self.tray.run, daemon=True).start()
 
     # ---- jendela pengaturan ----
@@ -4446,7 +4855,7 @@ class DictationEngine:
                 txt, fg = "Sunyi", "#949BA4"
             self.discord_level_status.config(text=txt, fg=fg)
         # 50 ms halus (20 FPS) saat aktif/meluruh, 150 ms hemat CPU saat sunyi
-        win.after(50 if (active or shown > 0.0) else 150, self._meter_tick)
+        self._meter_after_id = win.after(50 if (active or shown > 0.0) else 150, self._meter_tick)
 
     def open_settings(self):
         if self.settings_win and self.settings_win.winfo_exists():
@@ -4495,11 +4904,31 @@ class DictationEngine:
 
         win.bind_all("<MouseWheel>", _wheel)
 
+        art_timer_id = {"id": None}
+
         def cleanup_win():
             self.cancel_hotkey_capture()
             self.stop_mic_monitor()
             self.stop_articulation_rec(reset_ui=False)
+            # Hentikan Tes Live jika masih berjalan saat jendela Pengaturan ditutup
+            if self.session and self.session.test_only:
+                self.request("stop")
+            # Batalkan semua timer after() agar tidak muncul Tcl bgerror setelah jendela dihancurkan
+            mid = getattr(self, "_meter_after_id", None)
+            if mid is not None:
+                try:
+                    win.after_cancel(mid)
+                except Exception:
+                    pass
+                self._meter_after_id = None
+            if art_timer_id["id"] is not None:
+                try:
+                    win.after_cancel(art_timer_id["id"])
+                except Exception:
+                    pass
+                art_timer_id["id"] = None
             self._art_reset_ui_cb = None
+            self._sync_settings_cb = None
             self._apply_theme_cb = None
             try:
                 win.unbind_all("<MouseWheel>")
@@ -4586,13 +5015,17 @@ class DictationEngine:
 
         art_target_var = tk.StringVar(value=ARTICULATION_PROMPTS[0][1])
 
+        art_idx_state = {"i": 0}
+
         def on_art_cat(_e=None):
-            txt = art_prompt_map.get(art_cat_var.get())
+            sel = art_cat_var.get()
+            txt = art_prompt_map.get(sel)
             if txt:
                 art_target_var.set(txt)
+                if sel in art_prompt_names:
+                    art_idx_state["i"] = art_prompt_names.index(sel)
 
         art_cat_combo.bind("<<ComboboxSelected>>", on_art_cat)
-        art_idx_state = {"i": 0}
 
         def next_art_prompt():
             art_idx_state["i"] = (art_idx_state["i"] + 1) % len(ARTICULATION_PROMPTS)
@@ -4647,14 +5080,24 @@ class DictationEngine:
             if kb is None or not kb.winfo_exists() or not added_pairs:
                 return
             raw_text = kb.get("1.0", "end-1c")
-            existing_keys = set()
-            for ln in raw_text.splitlines():
+            norm_added = {k.lower(): (k, v) for k, v in added_pairs.items()}
+            lines = raw_text.splitlines() if raw_text else []
+            updated_lines = []
+            seen_keys = set()
+            for ln in lines:
                 if "=" in ln:
-                    existing_keys.add(ln.split("=", 1)[0].strip().lower())
-            new_lines = [f"{k} = {v}" for k, v in added_pairs.items() if k.lower() not in existing_keys]
-            if new_lines:
-                prefix = "\n" if raw_text and not raw_text.endswith("\n") else ""
-                kb.insert("end-1c", prefix + "\n".join(new_lines))
+                    lk = ln.split("=", 1)[0].strip().lower()
+                    if lk in norm_added:
+                        k_new, v_new = norm_added[lk]
+                        updated_lines.append(f"{k_new} = {v_new}")
+                        seen_keys.add(lk)
+                        continue
+                updated_lines.append(ln)
+            for lk, (k_new, v_new) in norm_added.items():
+                if lk not in seen_keys:
+                    updated_lines.append(f"{k_new} = {v_new}")
+            kb.delete("1.0", "end")
+            kb.insert("1.0", "\n".join(updated_lines))
 
         def _apply_pending_art_pairs():
             if not art_pending_pairs:
@@ -4686,8 +5129,6 @@ class DictationEngine:
             "Klik 'Mulai Cek Artikulasi', baca kalimat di atas dengan suara normal, lalu klik 'Stop & Nilai'.\n"
             "Hijau = tepat | Kuning = hampir tepat | Merah = salah tangkap/terlewat + saran penyetelan mic."
         )
-
-        art_timer_id = {"id": None}
 
         def _render_art_report(res):
             if not art_result_box.winfo_exists():
@@ -4727,9 +5168,12 @@ class DictationEngine:
                     art_pending_pairs.clear()
                     if added:
                         _append_kamus_box(added)
-                    art_result_box.insert("end", f"\nOtomatis dipelajari ke Kamus ({len(pairs)}): {preview}", "ok")
-                    if art_apply_btn.winfo_exists():
-                        art_apply_btn.config(state="disabled", text="Otomatis Tersimpan ✓")
+                        added_prev = ", ".join(f"{k} -> {v}" for k, v in added.items())
+                        art_result_box.insert("end", f"\nOtomatis dipelajari ke Kamus ({len(added)}): {added_prev}", "ok")
+                        if art_apply_btn.winfo_exists():
+                            art_apply_btn.config(state="disabled", text="Otomatis Tersimpan ✓")
+                    elif art_apply_btn.winfo_exists():
+                        art_apply_btn.config(state="disabled", text="Sudah Ada di Kamus")
                 else:
                     art_result_box.insert("end", f"\nSiap dipelajari ({len(pairs)}): {preview}", "near")
                     if art_apply_btn.winfo_exists():
@@ -5430,28 +5874,60 @@ class DictationEngine:
             style="CardMuted.TLabel",
         ).pack(side="left", padx=4)
 
+        def _make_scrolled_text(parent, height, pack_kw, card_style=False):
+            wrap = ttk.Frame(parent, style="Card.TFrame" if card_style else "TFrame")
+            wrap.pack(fill="x", **pack_kw)
+            txt = tk.Text(wrap, height=height, wrap="word", relief="flat", highlightthickness=1)
+            sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            txt.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            return txt
+
         ttk.Label(
             gbox,
             text="Nama Karakter / Istilah Game Tambahan (pisahkan koma atau baris baru, otomatis dikenali):",
             style="Card.TLabel",
         ).pack(anchor="w", padx=8, pady=(2, 0))
-        custom_glos_box = scrolledtext.ScrolledText(gbox, height=2, wrap="word", relief="flat", highlightthickness=1)
-        custom_glos_box.pack(fill="x", padx=8, pady=(2, 8))
+        custom_glos_box = _make_scrolled_text(gbox, height=2, pack_kw={"padx": 8, "pady": (2, 8)}, card_style=True)
         custom_glos_box.insert("1.0", self.cfg.get("custom_game_terms", ""))
         text_widgets.append((custom_glos_box, 10))
 
         ttk.Label(frm, text="Kamus Koreksi / Cadel (kata salah = kata benar, 1 per baris):").pack(anchor="w", padx=12)
-        kamus_box = scrolledtext.ScrolledText(frm, height=3, wrap="word", relief="flat", highlightthickness=1)
-        kamus_box.pack(fill="x", padx=12, pady=(2, 6))
+        kamus_box = _make_scrolled_text(frm, height=3, pack_kw={"padx": 12, "pady": (2, 6)}, card_style=False)
         kamus_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
         kamus_box_ref["w"] = kamus_box
         text_widgets.append((kamus_box, 10))
 
         ttk.Label(frm, text="System Prompt untuk AI (cadel, gaya nulis, anti-penolakan):").pack(anchor="w", padx=12)
-        prompt_box = scrolledtext.ScrolledText(frm, height=3, wrap="word", relief="flat", highlightthickness=1)
-        prompt_box.pack(fill="x", padx=12, pady=(2, 6))
+        prompt_box = _make_scrolled_text(frm, height=3, pack_kw={"padx": 12, "pady": (2, 6)}, card_style=False)
         prompt_box.insert("1.0", self.cfg.get("system_prompt", ""))
         text_widgets.append((prompt_box, 10))
+
+        def sync_settings_from_cfg():
+            if not win.winfo_exists():
+                return
+            live_var.set(bool(self.cfg.get("live_mode", True)))
+            out_var.set(self.cfg.get("output_mode", "type"))
+            polish_var.set(bool(self.cfg.get("live_ai_polish", True)))
+            glos_en_var.set(bool(self.cfg.get("game_glossary_enabled", True)))
+            prof_var.set(self.cfg.get("active_profile", "whisper_only"))
+            mode_var.set(self.cfg.get("writing_mode", "narasi"))
+            fill_mics()
+
+        self._sync_settings_cb = sync_settings_from_cfg
+
+        # Cegah roda mouse di atas Combobox / Spinbox tertutup mengubah pilihan setting tanpa sengaja saat menggulir halaman
+        def _wheel_forward_break(e):
+            _wheel(e)
+            return "break"
+
+        _walk_q = [frm]
+        while _walk_q:
+            _w = _walk_q.pop()
+            if isinstance(_w, (ttk.Combobox, ttk.Spinbox)):
+                _w.bind("<MouseWheel>", _wheel_forward_break)
+            _walk_q.extend(_w.winfo_children())
 
         def apply_settings_theme():
             if not win.winfo_exists():
@@ -5492,8 +5968,9 @@ class DictationEngine:
             for line in kamus_box.get("1.0", "end").splitlines():
                 if "=" in line:
                     k, v = line.split("=", 1)
-                    if k.strip():
-                        kamus[k.strip()] = v.strip()
+                    ks, vs = k.strip(), v.strip()
+                    if ks and vs:
+                        kamus[ks] = vs
             old_sig = (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
             old_prof = self.cfg.get("active_profile", "whisper_only")
             old_models = dict(self.cfg.get("models", {}))
@@ -5501,12 +5978,13 @@ class DictationEngine:
             if perf_var.get() != self.cfg.get("perf_profile"):
                 self.cfg.update(PRESETS[perf_var.get()])
                 self.cfg["perf_profile"] = perf_var.get()
-            try:
-                self.cfg["idle_unload_minutes"] = max(0.0, float(idle_var.get()))
-            except ValueError:
-                pass
+            self.cfg["idle_unload_minutes"] = _clamp_float(
+                idle_var.get(), 0.0, 240.0, self.cfg.get("idle_unload_minutes", 5.0)
+            )
             self.cfg["suppress_hotkey"] = bool(sup_var.get())
             if trigger_var.get() != self.cfg.get("trigger_mode"):
+                if self._key_down and self._push_mode:
+                    self.request("stop")
                 self._key_down = False
             self.cfg["trigger_mode"] = trigger_var.get()
             self.cfg["live_mode"] = bool(live_var.get())
@@ -5530,8 +6008,7 @@ class DictationEngine:
             self.llama.low_priority = bool(self.cfg.get("low_priority", True))
             self._sync_hot_cfg()
             save_config(self.cfg)
-            if old_sig != (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads")):
-                threading.Thread(target=self.reload_whisper, daemon=True).start()
+            need_whisper_reload = old_sig != (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
             new_prof = prof_var.get()
             need_profile_apply = (
                 new_prof != old_prof
@@ -5540,32 +6017,38 @@ class DictationEngine:
                     or old_llama_cfg != (self.cfg.get("llama_threads"), self.cfg.get("low_priority"))
                 ))
             )
+            messagebox.showinfo("Tersimpan", "Pengaturan berhasil disimpan dan diterapkan.", parent=win)
+            cleanup_win()
+            win.destroy()
+            if need_whisper_reload:
+                self.request("reload_whisper")
             if need_profile_apply:
                 threading.Thread(target=self.apply_profile, args=(new_prof,), daemon=True).start()
             if not self.session:
                 self._set_tray_status(self._ready_text())
             self._refresh_tray_menu()
-            messagebox.showinfo("Tersimpan", "Pengaturan berhasil disimpan dan diterapkan.", parent=win)
-            cleanup_win()
-            win.destroy()
 
         ttk.Button(frm, text="Simpan & Terapkan", command=on_save).pack(pady=4)
         self._meter_tick()
 
     def _browse_gguf(self, target_var):
-        path = filedialog.askopenfilename(
-            title="Pilih File Model GGUF",
-            filetypes=[("GGUF Model", "*.gguf"), ("All Files", "*.*")],
-        )
+        kw = {
+            "title": "Pilih File Model GGUF",
+            "filetypes": [("GGUF Model", "*.gguf"), ("All Files", "*.*")],
+        }
+        if self.settings_win and self.settings_win.winfo_exists():
+            kw["parent"] = self.settings_win
+        path = filedialog.askopenfilename(**kw)
         if path:
             target_var.set(path)
 
     def quit_app(self):
         self._stop_evt.set()
         self._watch_evt.set()
+        self.cmd_q.put(("_quit",))
         self.cancel_hotkey_capture()
         self.stop_mic_monitor()
-        self.stop_articulation_rec()
+        self.stop_articulation_rec(reset_ui=False)
         if self.listener:
             try:
                 self.listener.stop()
@@ -5574,11 +6057,13 @@ class DictationEngine:
         sess = self.session
         if sess:
             self.session = None
-            try:
-                sess.audio.stop()
-            except Exception:
-                pass
+            with self._audio_lock:
+                try:
+                    sess.audio.stop()
+                except Exception:
+                    pass
             if sess.live:
+                sess.live.abandoned.set()
                 sess.live.stop_evt.set()
                 sess.live.join(timeout=3.0)
         if self.whisper_lock.acquire(timeout=2.0):

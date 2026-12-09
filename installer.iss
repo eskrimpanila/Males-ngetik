@@ -3,7 +3,7 @@
 ; Sudah mencakup: PrivateDictation.exe + Python runtime + VC++ DLL + 16 CUDA/cuDNN DLL
 
 #define MyAppName "Private Dictation"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Males Ngetik"
 #define MyAppURL "https://github.com/eskrimpanila/Males-ngetik"
 #define MyAppExeName "PrivateDictation.exe"
@@ -51,8 +51,8 @@ Name: "{app}\llama_bin"
 Name: "{app}\models"
 
 [Files]
-; Sertakan semua hasil build (EXE, _internal runtime, cuda_dlls) kecuali config/log pribadi
-Source: "{#MyDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,*.log,__pycache__\*"
+; Sertakan semua hasil build (EXE, _internal runtime, cuda_dlls) kecuali config/log/model pribadi
+Source: "{#MyDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "config.json,*.log,__pycache__\*,models\*,*.gguf"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
@@ -79,6 +79,7 @@ var
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im PrivateDictation.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im llama-server.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -87,8 +88,8 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall(): Boolean;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  StopRunningApp();
-  Result := True;
+  if CurUninstallStep = usUninstall then
+    StopRunningApp();
 end;
