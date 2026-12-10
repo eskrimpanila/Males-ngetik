@@ -86,12 +86,26 @@ if os.name == "nt":
 
         _K32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
         _K32.CreateMutexW.restype = wintypes.HANDLE
+
+        _K32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        _K32.CreateEventW.restype = wintypes.HANDLE
+
+        _K32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        _K32.OpenEventW.restype = wintypes.HANDLE
+
+        _K32.SetEvent.argtypes = [wintypes.HANDLE]
+        _K32.SetEvent.restype = wintypes.BOOL
+
+        _K32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        _K32.WaitForSingleObject.restype = wintypes.DWORD
     except Exception:
         _U32 = None
         _K32 = None
 
 
 _INSTANCE_MUTEX = None
+_SHOW_EVENT = None
+_SHOW_EVENT_NAME = "Local\\PrivateDictationShowSettingsEvent"
 
 
 def _acquire_single_instance(name="Local\\PrivateDictationSingleInstanceMutex"):
@@ -112,6 +126,51 @@ def _acquire_single_instance(name="Local\\PrivateDictationSingleInstanceMutex"):
         return True
     except Exception:
         return True
+
+
+def _signal_existing_instance(event_name=_SHOW_EVENT_NAME):
+    """Beri sinyal ke instance yang sudah berjalan agar langsung membuka jendela Pengaturan."""
+    if _K32 is None:
+        return False
+    try:
+        # EVENT_MODIFY_STATE = 0x0002
+        h = _K32.OpenEventW(0x0002, False, event_name)
+        if not h:
+            return False
+        try:
+            return bool(_K32.SetEvent(h))
+        finally:
+            _K32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _start_show_watcher(on_show, stop_evt, event_name=_SHOW_EVENT_NAME):
+    """Pantau sinyal dari instance ke-2 (nol CPU: menunggu di kernel) untuk membuka jendela Pengaturan."""
+    global _SHOW_EVENT
+    if _K32 is None:
+        return None
+    try:
+        h = _K32.CreateEventW(None, False, False, event_name)
+        if not h:
+            return None
+        _SHOW_EVENT = h
+
+        def _watch():
+            while not stop_evt.is_set():
+                res = _K32.WaitForSingleObject(h, 500)
+                if stop_evt.is_set():
+                    break
+                if res == 0:  # WAIT_OBJECT_0
+                    try:
+                        on_show()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_watch, daemon=True).start()
+        return h
+    except Exception:
+        return None
 
 
 def _trim_working_set():
@@ -1405,6 +1464,7 @@ class VoiceProcessor:
         self._gate_hold = 0
         self._agc_gain = 1.0
         self.last_gate_open = False
+        self.last_pre_gate_rms = 0.0
 
     def _denoise_frame(self, frame):
         over_sub, g_floor, dd_alpha = _NS_PARAMS[self.ns_mode]
@@ -1468,6 +1528,8 @@ class VoiceProcessor:
                 out = out * np.float32(self._agc_gain)
             return np.clip(_soft_limit(out), -1.0, 1.0)
         rms = float(np.sqrt(np.dot(block, block) / n))
+        if rms > self.last_pre_gate_rms:
+            self.last_pre_gate_rms = rms
         # Lacak lantai kebisingan untuk Auto Sensitivity (adaptif naik pelan bila noise ruangan naik)
         if rms < self._noise_rms:
             self._noise_rms = max(0.001, 0.75 * self._noise_rms + 0.25 * rms)
@@ -1480,15 +1542,21 @@ class VoiceProcessor:
             min_floor = 0.004 * max(1.0, self.gain)
             thr = max(min_floor, min(0.15, self._noise_rms * 2.4))
             gate_enabled = self.ns_mode != "off"
+            active_speech = rms >= thr
+            hold_frames = 16
         else:
             thr = 10.0 ** (self.sens_db / 20.0)
             gate_enabled = self.sens_db > -60
+            # Histeresis ala Discord: butuh suara >= thr untuk MEMBUKA gate (kedap terhadap suara sekitar/jauh),
+            # tapi saat gate sudah terbuka tetap menjaga konsonan lembut suara dekat hingga -5 dB di bawah ambang
+            thr_eff = (thr * 0.56) if self.last_gate_open else thr
+            active_speech = rms >= thr_eff
+            hold_frames = 12 if self.sens_db >= -26 else 16
 
-        active_speech = rms >= thr
         if gate_enabled:
             if active_speech:
                 target = 1.0
-                self._gate_hold = 16  # ~256 ms tahan agar ujung kata & jeda suku kata tidak terpotong
+                self._gate_hold = hold_frames  # ~192-256 ms tahan agar ujung kata & jeda suku kata tidak terpotong
                 self.last_gate_open = True
             elif self._gate_hold > 0:
                 target = 1.0
@@ -1498,7 +1566,7 @@ class VoiceProcessor:
                 target = 0.0
                 self.last_gate_open = False
             prev_env = self._gate_env
-            step_alpha = 0.65 if target > prev_env else 0.22  # attack cepat, release halus
+            step_alpha = 0.75 if target > prev_env else 0.24  # attack cepat & tajam, release halus
             next_env = prev_env + step_alpha * (target - prev_env)
             if next_env < 0.005 and target == 0.0:
                 next_env = 0.0
@@ -1530,6 +1598,7 @@ class VoiceProcessor:
         return np.clip(_soft_limit(block), -1.0, 1.0)
 
     def process(self, mono_16k):
+        self.last_pre_gate_rms = 0.0
         if len(mono_16k) == 0:
             return np.zeros(0, dtype="float32")
         x = mono_16k if mono_16k.dtype == np.float32 else mono_16k.astype("float32")
@@ -1542,6 +1611,7 @@ class VoiceProcessor:
             if self.auto_sens and not self.auto_gain:
                 y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
                 y = _soft_limit(y)
+                self.last_pre_gate_rms = float(np.sqrt(np.dot(y, y) / len(y)))
                 self.last_gate_open = _array_peak(y) >= 0.004
                 return np.clip(y, -1.0, 1.0)
             y = x * np.float32(self.gain) if abs(self.gain - 1.0) >= 1e-4 else x
@@ -2098,6 +2168,45 @@ def _sens_db_to_bar(sens_db):
     return min(1.0, max(0.0, (float(sens_db) + 60.0) / 54.0))
 
 
+def _bar_to_sens_db(frac):
+    f = min(1.0, max(0.0, float(frac)))
+    return _clamp_sensitivity(round(f * 54.0 - 60.0))
+
+
+def _sens_db_to_reach_pct(sens_db):
+    """Konversi ambang gate dB (-10..-60) ke Jangkauan Tangkapan Mic 0..100% (kecil = dekat/kedap, besar = dengar sekitar)."""
+    db = _clamp_sensitivity(sens_db)
+    return int(round(((-10.0 - db) / 50.0) * 100.0))
+
+
+def _reach_pct_to_sens_db(pct):
+    """Konversi Jangkauan Tangkapan Mic 0..100% ke ambang gate dB (-10..-60)."""
+    p = min(100.0, max(0.0, float(pct)))
+    return _clamp_sensitivity(round(-10.0 - (p / 100.0) * 50.0))
+
+
+def _reach_label(sens_db):
+    db = _clamp_sensitivity(sens_db)
+    pct = _sens_db_to_reach_pct(db)
+    if pct <= 25:
+        tier = "Sangat Kedap"
+    elif pct <= 45:
+        tier = "Dekat / Kedap"
+    elif pct <= 70:
+        tier = "Setengah / Sekitar"
+    else:
+        tier = "Lebar / Peka"
+    return f"{tier} • {pct}% ({db} dB)"
+
+
+REACH_PRESETS = (
+    ("Sangat Kedap", 20),
+    ("Dekat", 35),
+    ("Setengah", 55),
+    ("Lebar", 85),
+)
+
+
 class AudioIn:
     """Satu sesi rekaman: stream + antrean sendiri (tidak berbagi state dengan rekaman lain)."""
 
@@ -2211,8 +2320,8 @@ class LiveSession(threading.Thread):
                 p = _array_peak(clean)
                 if p > self.peak:
                     self.peak = p
-                rms = float(np.sqrt(np.dot(clean, clean) / len(clean)))
-                self.audio_in.report_processed_rms(rms)
+                meter_rms = self.dsp.last_pre_gate_rms if self.dsp.last_pre_gate_rms > 0.0 else float(np.sqrt(np.dot(clean, clean) / len(clean)))
+                self.audio_in.report_processed_rms(meter_rms)
                 self.total_samples += len(clean)
                 chunks.append(clean)
         if chunks:
@@ -2777,7 +2886,7 @@ class DiscordSlider(tk.Canvas):
 
 
 class DiscordLevelMeter(tk.Canvas):
-    """Meter Input Level bergaya Discord: deretan bar kapsul vertikal rapi + penanda ambang sensitivitas."""
+    """Meter Input Level bergaya Discord: deretan bar kapsul + garis ambang sensitivitas yang bisa langsung digeser."""
 
     def __init__(
         self,
@@ -2787,7 +2896,9 @@ class DiscordLevelMeter(tk.Canvas):
         inactive_color="#4E5058",
         below_color="#F0B232",
         bg="#232428",
-        height=26,
+        height=28,
+        on_threshold_change=None,
+        on_threshold_release=None,
     ):
         super().__init__(parent, height=height, bg=bg, highlightthickness=0, bd=0)
         self._num_bars = max(8, int(num_bars))
@@ -2797,10 +2908,45 @@ class DiscordLevelMeter(tk.Canvas):
         self._threshold = None  # None (auto) atau 0.0..1.0 (manual sensitivity marker)
         self._shown = 0.0
         self._last_lit = -1
+        self._last_open = None
         self._bar_ids = []
         self._thr_line = None
+        self._thr_top = None
+        self._thr_bot = None
         self._built = False
+        self._dragging = False
+        self._on_thr_change = on_threshold_change
+        self._on_thr_release = on_threshold_release
         self.bind("<Configure>", lambda _e: self._rebuild())
+        if on_threshold_change or on_threshold_release:
+            self.config(cursor="sb_h_double_arrow")
+            self.bind("<Button-1>", self._on_press)
+            self.bind("<B1-Motion>", self._on_drag)
+            self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _x_to_frac(self, x):
+        w = max(self.winfo_width(), 20)
+        pad_x = 6
+        return min(1.0, max(0.0, (x - pad_x) / max(1.0, w - 2 * pad_x)))
+
+    def _on_press(self, event):
+        self._dragging = True
+        frac = self._x_to_frac(event.x)
+        if self._on_thr_change:
+            self._on_thr_change(frac)
+
+    def _on_drag(self, event):
+        if self._dragging:
+            frac = self._x_to_frac(event.x)
+            if self._on_thr_change:
+                self._on_thr_change(frac)
+
+    def _on_release(self, event):
+        if self._dragging:
+            self._dragging = False
+            frac = self._x_to_frac(event.x)
+            if self._on_thr_release:
+                self._on_thr_release(frac)
 
     def set_color(self, hex_color):
         c = _valid_hex_color(hex_color, self._active)
@@ -2832,22 +2978,25 @@ class DiscordLevelMeter(tk.Canvas):
             return
         self.delete("all")
         self._bar_ids = []
-        pad_x = 4
+        pad_x = 6
         n = self._num_bars
         step = (w - 2 * pad_x) / n
         bw = max(4, min(7, int(round(step * 0.42))))
         r = bw * 0.5
-        y0 = max(r + 2.0, (h - 14.0) * 0.5 + r)
-        y1 = min(h - r - 2.0, h - y0)
+        y0 = max(r + 4.0, (h - 14.0) * 0.5 + r)
+        y1 = min(h - r - 4.0, h - y0)
         if y1 < y0:
             y0 = y1 = h * 0.5
         for i in range(n):
             cx = pad_x + (i + 0.5) * step
             item = self.create_line(cx, y0, cx, y1, width=bw, fill=self._inactive, capstyle=tk.ROUND)
             self._bar_ids.append(item)
-        self._thr_line = self.create_line(0, 1, 0, h - 1, width=2, fill="#FFFFFF", state="hidden")
+        self._thr_line = self.create_line(0, 2, 0, h - 2, width=2, fill="#FFFFFF", state="hidden")
+        self._thr_top = self.create_oval(0, 0, 0, 0, fill="#FFFFFF", outline="#1E1F22", width=1, state="hidden")
+        self._thr_bot = self.create_oval(0, 0, 0, 0, fill="#FFFFFF", outline="#1E1F22", width=1, state="hidden")
         self._built = True
         self._last_lit = -1
+        self._last_open = None
         self._update_threshold_line()
         self._paint_bars()
 
@@ -2856,28 +3005,36 @@ class DiscordLevelMeter(tk.Canvas):
             return
         if self._threshold is None:
             self.itemconfig(self._thr_line, state="hidden")
+            self.itemconfig(self._thr_top, state="hidden")
+            self.itemconfig(self._thr_bot, state="hidden")
             return
         w = self.winfo_width()
         h = self.winfo_height()
-        pad_x = 4
+        pad_x = 6
         tx = pad_x + self._threshold * max(1.0, w - 2 * pad_x)
-        self.coords(self._thr_line, tx, 1, tx, h - 1)
+        self.coords(self._thr_line, tx, 3, tx, h - 3)
+        self.coords(self._thr_top, tx - 4, 0, tx + 4, 7)
+        self.coords(self._thr_bot, tx - 4, h - 7, tx + 4, h)
         self.itemconfig(self._thr_line, state="normal")
+        self.itemconfig(self._thr_top, state="normal")
+        self.itemconfig(self._thr_bot, state="normal")
 
     def _paint_bars(self):
         if not self._built:
             return
         lit = int(round(self._shown * self._num_bars))
-        if lit == self._last_lit:
-            return
         thr_idx = int(round(self._threshold * self._num_bars)) if self._threshold is not None else 0
+        # Gaya Discord: bila level menembus ambang (gate terbuka), semua bar aktif menyala hijau;
+        # bila di bawah ambang (teredam/kedap), bar menyala kuning/oranye agar jarak suara sekitar terlihat jelas!
+        gate_open = (self._threshold is None) or (lit > thr_idx)
+        if lit == self._last_lit and gate_open == self._last_open:
+            return
+        active_fill = self._active if gate_open else self._below
         for i, item in enumerate(self._bar_ids):
-            if i < lit:
-                col = self._below if (self._threshold is not None and i < thr_idx) else self._active
-            else:
-                col = self._inactive
+            col = active_fill if i < lit else self._inactive
             self.itemconfig(item, fill=col)
         self._last_lit = lit
+        self._last_open = gate_open
 
 
 class DiscordToggle(tk.Canvas):
@@ -3748,15 +3905,15 @@ class DictationEngine:
         return self._run_whisper(fn)
 
     # ---- profil / mode / mic ----
-    def _notify_settings_sync(self):
+    def _notify_settings_sync(self, field=None):
         cb = getattr(self, "_sync_settings_cb", None)
         if cb is not None and self.settings_win is not None:
-            self.ui(cb)
+            self.ui(cb, field)
 
     def apply_profile(self, profile):
         self.cfg["active_profile"] = profile
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("active_profile")
         if profile == "whisper_only":
             self.llama.stop()
         else:
@@ -3777,13 +3934,13 @@ class DictationEngine:
     def set_writing_mode(self, mode):
         self.cfg["writing_mode"] = mode
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("writing_mode")
         self._refresh_tray_menu()
 
     def set_live_mode(self, on):
         self.cfg["live_mode"] = bool(on)
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("live_mode")
         if not self.session:
             self._set_tray_status(self._ready_text())
 
@@ -3791,21 +3948,21 @@ class DictationEngine:
         self.cfg["output_mode"] = mode
         self._sync_hot_cfg()
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("output_mode")
         if not self.session:
             self._set_tray_status(self._ready_text())
 
     def set_ai_polish(self, on):
         self.cfg["live_ai_polish"] = bool(on)
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("live_ai_polish")
         if not self.session:
             self._set_tray_status(self._ready_text())
 
     def set_game_glossary(self, on):
         self.cfg["game_glossary_enabled"] = bool(on)
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("game_glossary_enabled")
         self._refresh_tray_menu()
 
     def set_input_device(self, dev):
@@ -3815,7 +3972,7 @@ class DictationEngine:
         self.cfg["input_device"] = {"name": dev["name"], "hostapi": dev["hostapi"]} if dev else None
         self._mic_name_cache = dev["name"] if dev else None
         save_config(self.cfg)
-        self._notify_settings_sync()
+        self._notify_settings_sync("input_device")
         write_log(f"Mic dipilih: {dev['label'] if dev else 'default Windows'}")
         if was_mon and self.start_mic_monitor():
             self.ui(
@@ -3963,7 +4120,7 @@ class DictationEngine:
                         dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
                         clean = dsp.process(mono16)
                         if len(clean):
-                            rms = float(np.sqrt(np.dot(clean, clean) / len(clean)))
+                            rms = dsp.last_pre_gate_rms if dsp.last_pre_gate_rms > 0.0 else float(np.sqrt(np.dot(clean, clean) / len(clean)))
                             if rms > self._art_rms:
                                 self._art_rms = rms
                 except Exception:
@@ -4062,7 +4219,7 @@ class DictationEngine:
                     dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
                     clean = dsp.process(mono16)
                     if len(clean):
-                        rms = float(np.sqrt(np.dot(clean, clean) / len(clean)))
+                        rms = dsp.last_pre_gate_rms if dsp.last_pre_gate_rms > 0.0 else float(np.sqrt(np.dot(clean, clean) / len(clean)))
                         if rms > self._mon_rms:
                             self._mon_rms = rms
                 except Exception:
@@ -4158,7 +4315,7 @@ class DictationEngine:
                         dsp.update(self._input_gain, self._ns_mode, self._auto_sens, self._sens_db, self._auto_gain)
                         clean = dsp.process(mono16)
                         if len(clean):
-                            rms = float(np.sqrt(np.dot(clean, clean) / len(clean)))
+                            rms = dsp.last_pre_gate_rms if dsp.last_pre_gate_rms > 0.0 else float(np.sqrt(np.dot(clean, clean) / len(clean)))
                             if rms > self._test_mic_rms:
                                 self._test_mic_rms = rms
                 except Exception:
@@ -4723,7 +4880,8 @@ class DictationEngine:
 
             return pystray.MenuItem(
                 label,
-                lambda icon, item, d=dev: threading.Thread(target=self.set_input_device, args=(d,), daemon=True).start(),
+                # PENTING: pystray._assert_action HANYA mengizinkan maks 2 argumen (icon, item) — dev sudah terikat lewat closure mic_item!
+                lambda icon, item: threading.Thread(target=self.set_input_device, args=(dev,), daemon=True).start(),
                 checked=is_checked,
                 radio=True,
             )
@@ -4815,7 +4973,21 @@ class DictationEngine:
                 init_title,
                 self._build_menu(),
             )
-        threading.Thread(target=self.tray.run, daemon=True).start()
+
+        def _on_ready(icon):
+            icon.visible = True
+            self._set_tray_status(self.last_status, recording=self.recording)
+
+        def _run_tray():
+            try:
+                self.tray.run(setup=_on_ready)
+            except Exception:
+                write_log("Tray error: " + traceback.format_exc())
+                if not self._stop_evt.is_set():
+                    # Fallback: buka jendela Pengaturan agar aplikasi tidak pernah terjebak tak terlihat
+                    self.ui(self.open_settings)
+
+        threading.Thread(target=_run_tray, daemon=True).start()
 
     # ---- jendela pengaturan ----
     def _meter_tick(self):
@@ -4846,8 +5018,18 @@ class DictationEngine:
         if self.discord_level and self.discord_level.winfo_exists():
             shown = self.discord_level.set_level(bar_norm)
         if self.discord_level_status and self.discord_level_status.winfo_exists():
+            manual_gate = (not getattr(self, "_auto_sens", True)) and (getattr(self, "_sens_db", -45) > -60)
+            thr_bar = _sens_db_to_bar(getattr(self, "_sens_db", -45)) if manual_gate else 0.0
             if not active and shown <= 0.0:
                 txt, fg = "Siap", "#949BA4"
+            elif manual_gate:
+                if bar_norm >= thr_bar or shown > thr_bar:
+                    act_fg = self.discord_level._active if self.discord_level else "#23A55A"
+                    txt, fg = "Tertangkap (masuk jangkauan)", act_fg
+                elif rms_lvl > 0.002 or shown > 0.04:
+                    txt, fg = "Teredam (di luar jangkauan)", "#F0B232"
+                else:
+                    txt, fg = "Sunyi", "#949BA4"
             elif rms_lvl > 0.008 or shown > 0.15:
                 act_fg = self.discord_level._active if self.discord_level else "#23A55A"
                 txt, fg = "Suara terdeteksi", act_fg
@@ -4859,6 +5041,10 @@ class DictationEngine:
 
     def open_settings(self):
         if self.settings_win and self.settings_win.winfo_exists():
+            try:
+                self.settings_win.deiconify()
+            except Exception:
+                pass
             self.settings_win.lift()
             self.settings_win.focus_force()
             return
@@ -5345,11 +5531,15 @@ class DictationEngine:
         )
         self.discord_level_status.pack(side="right")
 
+        reach_ui_cbs = {"apply_db": None}
+
         self.discord_level = DiscordLevelMeter(
             dc_card,
             num_bars=26,
             active_color=cur_level_col,
             bg=dc_bg,
+            on_threshold_change=lambda frac: reach_ui_cbs["apply_db"] and reach_ui_cbs["apply_db"](_bar_to_sens_db(frac), persist=False),
+            on_threshold_release=lambda frac: reach_ui_cbs["apply_db"] and reach_ui_cbs["apply_db"](_bar_to_sens_db(frac), persist=True),
         )
         self.discord_level.pack(fill="x", pady=(6, 10))
         if not cur_auto_sens:
@@ -5405,27 +5595,54 @@ class DictationEngine:
             ns_btns[m_key] = b
         refresh_ns_buttons(cur_ns, cur_slider_col)
 
-        # --- Sensitivitas Input (Noise Gate) & Auto Gain Control (AGC) ---
+        # --- Jangkauan Tangkapan Mic / Sensitivitas Input (Noise Gate seperti Discord) ---
         sens_hdr = tk.Frame(dc_card, bg=dc_bg)
-        sens_hdr.pack(fill="x", pady=(4, 2))
+        sens_hdr.pack(fill="x", pady=(4, 1))
         tk.Label(
-            sens_hdr, text="Sensitivitas Input (Noise Gate)", bg=dc_bg, fg=dc_text,
+            sens_hdr, text="Jangkauan Tangkapan Mic (Kedap <-> Sekitar)", bg=dc_bg, fg=dc_text,
             font=("Segoe UI", 9, "bold"),
         ).pack(side="left")
         sens_val_lbl = tk.Label(
             sens_hdr,
-            text="Otomatis" if cur_auto_sens else f"{cur_sens_db} dB",
+            text="Otomatis" if cur_auto_sens else _reach_label(cur_sens_db),
             bg=dc_bg, fg=dc_sub, font=("Segoe UI", 8, "bold"),
         )
         sens_val_lbl.pack(side="right", padx=(8, 0))
 
+        reach_preset_btns = {}
+
+        def _refresh_reach_presets(is_auto, sens_db, accent_hex):
+            cur_pct = _sens_db_to_reach_pct(sens_db)
+            best_pct = min((p for _, p in REACH_PRESETS), key=lambda p: abs(p - cur_pct))
+            for p_pct, btn in reach_preset_btns.items():
+                if not btn.winfo_exists():
+                    continue
+                if (not is_auto) and abs(cur_pct - p_pct) <= 8 and p_pct == best_pct:
+                    btn.config(bg=accent_hex, fg="#FFFFFF", activebackground=accent_hex)
+                else:
+                    btn.config(bg="#2B2D31", fg=dc_sub, activebackground="#383A40")
+
+        def _apply_manual_sens_db(db_val, persist=True):
+            db = self.set_input_sensitivity(db_val, persist=persist)
+            if self._auto_sens:
+                self.set_auto_sensitivity(False, persist=persist)
+                auto_sens_tog.set_value(False, notify=False)
+            pct = _sens_db_to_reach_pct(db)
+            if self.discord_sens_slider and self.discord_sens_slider.winfo_exists():
+                self.discord_sens_slider.set_value(pct, notify=False)
+            if self.discord_level and self.discord_level.winfo_exists():
+                self.discord_level.set_threshold(_sens_db_to_bar(db))
+            sens_val_lbl.config(text=_reach_label(db))
+            _refresh_reach_presets(False, db, self.cfg.get("slider_color", "#5865F2"))
+
+        reach_ui_cbs["apply_db"] = _apply_manual_sens_db
+
         def on_auto_sens_toggle(is_auto):
             self.set_auto_sensitivity(is_auto, persist=True)
-            if self.discord_sens_slider and self.discord_sens_slider.winfo_exists():
-                self.discord_sens_slider.set_enabled(not is_auto)
             if self.discord_level and self.discord_level.winfo_exists():
                 self.discord_level.set_threshold(None if is_auto else _sens_db_to_bar(self._sens_db))
-            sens_val_lbl.config(text="Otomatis" if is_auto else f"{self._sens_db} dB")
+            sens_val_lbl.config(text="Otomatis" if is_auto else _reach_label(self._sens_db))
+            _refresh_reach_presets(is_auto, self._sens_db, self.cfg.get("slider_color", "#5865F2"))
 
         auto_sens_tog = DiscordToggle(
             sens_hdr, value=cur_auto_sens, accent=cur_level_col, bg=dc_bg, on_change=on_auto_sens_toggle,
@@ -5433,29 +5650,55 @@ class DictationEngine:
         auto_sens_tog.pack(side="right")
         tk.Label(sens_hdr, text="Otomatis", bg=dc_bg, fg=dc_sub, font=("Segoe UI", 8)).pack(side="right", padx=(0, 6))
 
-        def on_sens_change(v):
-            sens_val_lbl.config(text=f"{v} dB")
-            self.set_input_sensitivity(v, persist=False)
-            if self.discord_level and self.discord_level.winfo_exists() and not self._auto_sens:
-                self.discord_level.set_threshold(_sens_db_to_bar(v))
+        tk.Label(
+            dc_card,
+            text="Kecil = dekat & kedap (suara sekitar diblokir) • Setengah = dengar sekitar • Geser slider atau garis putih di Input Level",
+            bg=dc_bg, fg=dc_sub, font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 2))
 
-        def on_sens_release(v):
-            sens_val_lbl.config(text=f"{v} dB")
-            self.set_input_sensitivity(v, persist=True)
+        def on_reach_change(pct):
+            _apply_manual_sens_db(_reach_pct_to_sens_db(pct), persist=False)
+
+        def on_reach_release(pct):
+            _apply_manual_sens_db(_reach_pct_to_sens_db(pct), persist=True)
 
         self.discord_sens_slider = DiscordSlider(
             dc_card,
-            min_val=-60,
-            max_val=-10,
-            value=cur_sens_db,
+            min_val=0,
+            max_val=100,
+            value=_sens_db_to_reach_pct(cur_sens_db),
             accent=cur_slider_col,
             bg=dc_bg,
             height=26,
-            on_change=on_sens_change,
-            on_release=on_sens_release,
+            on_change=on_reach_change,
+            on_release=on_reach_release,
         )
-        self.discord_sens_slider.set_enabled(not cur_auto_sens)
-        self.discord_sens_slider.pack(fill="x", pady=(2, 6))
+        self.discord_sens_slider.pack(fill="x", pady=(2, 0))
+
+        scale_lbl_row = tk.Frame(dc_card, bg=dc_bg)
+        scale_lbl_row.pack(fill="x", pady=(0, 4))
+        tk.Label(scale_lbl_row, text="Kecil (Dekat / Kedap)", bg=dc_bg, fg=dc_sub, font=("Segoe UI", 7)).pack(side="left")
+        tk.Label(scale_lbl_row, text="Lebar (Peka Sekitar)", bg=dc_bg, fg=dc_sub, font=("Segoe UI", 7)).pack(side="right")
+        tk.Label(scale_lbl_row, text="Setengah (Sekitar)", bg=dc_bg, fg=dc_sub, font=("Segoe UI", 7)).pack(expand=True)
+
+        preset_row = tk.Frame(dc_card, bg=dc_bg)
+        preset_row.pack(fill="x", pady=(0, 6))
+        for p_lbl, p_pct in REACH_PRESETS:
+            pb = tk.Button(
+                preset_row,
+                text=f"{p_lbl} ({p_pct}%)",
+                command=lambda p=p_pct: _apply_manual_sens_db(_reach_pct_to_sens_db(p), persist=True),
+                relief="flat",
+                bd=0,
+                padx=8,
+                pady=2,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+                activeforeground="#FFFFFF",
+            )
+            pb.pack(side="left", padx=(0, 4))
+            reach_preset_btns[p_pct] = pb
+        _refresh_reach_presets(cur_auto_sens, cur_sens_db, cur_slider_col)
 
         agc_row = tk.Frame(dc_card, bg=dc_bg)
         agc_row.pack(fill="x", pady=(2, 8))
@@ -5505,6 +5748,7 @@ class DictationEngine:
             if self.discord_sens_slider and self.discord_sens_slider.winfo_exists():
                 self.discord_sens_slider.set_color(c)
             refresh_ns_buttons(self._ns_mode, c)
+            _refresh_reach_presets(self._auto_sens, self._sens_db, c)
             slider_dot.config(bg=c)
             refresh_swatches(c)
             if getattr(self, "_apply_theme_cb", None):
@@ -5904,16 +6148,23 @@ class DictationEngine:
         prompt_box.insert("1.0", self.cfg.get("system_prompt", ""))
         text_widgets.append((prompt_box, 10))
 
-        def sync_settings_from_cfg():
+        def sync_settings_from_cfg(field=None):
             if not win.winfo_exists():
                 return
-            live_var.set(bool(self.cfg.get("live_mode", True)))
-            out_var.set(self.cfg.get("output_mode", "type"))
-            polish_var.set(bool(self.cfg.get("live_ai_polish", True)))
-            glos_en_var.set(bool(self.cfg.get("game_glossary_enabled", True)))
-            prof_var.set(self.cfg.get("active_profile", "whisper_only"))
-            mode_var.set(self.cfg.get("writing_mode", "narasi"))
-            fill_mics()
+            if field in (None, "live_mode"):
+                live_var.set(bool(self.cfg.get("live_mode", True)))
+            if field in (None, "output_mode"):
+                out_var.set(self.cfg.get("output_mode", "type"))
+            if field in (None, "live_ai_polish"):
+                polish_var.set(bool(self.cfg.get("live_ai_polish", True)))
+            if field in (None, "game_glossary_enabled"):
+                glos_en_var.set(bool(self.cfg.get("game_glossary_enabled", True)))
+            if field in (None, "active_profile"):
+                prof_var.set(self.cfg.get("active_profile", "whisper_only"))
+            if field in (None, "writing_mode"):
+                mode_var.set(self.cfg.get("writing_mode", "narasi"))
+            if field in (None, "input_device"):
+                fill_mics()
 
         self._sync_settings_cb = sync_settings_from_cfg
 
@@ -6073,8 +6324,23 @@ class DictationEngine:
                 self.whisper_lock.release()
         self.llama.stop()
         if self.settings_win and self.settings_win.winfo_exists():
+            mid = getattr(self, "_meter_after_id", None)
+            if mid is not None:
+                try:
+                    self.settings_win.after_cancel(mid)
+                except Exception:
+                    pass
+                self._meter_after_id = None
+            self._art_reset_ui_cb = None
+            self._sync_settings_cb = None
+            self._apply_theme_cb = None
             try:
                 self.settings_win.destroy()
+            except Exception:
+                pass
+        if _SHOW_EVENT is not None and _K32 is not None:
+            try:
+                _K32.SetEvent(_SHOW_EVENT)
             except Exception:
                 pass
         if self.tray:
@@ -6097,7 +6363,8 @@ def set_low_priority():
 
 if __name__ == "__main__":
     if not _acquire_single_instance():
-        write_log("Aplikasi sudah berjalan di system tray; mencegah instance ganda.")
+        _signal_existing_instance()
+        write_log("Aplikasi sudah berjalan di system tray; memberi sinyal buka Pengaturan.")
         sys.exit(0)
     initial_cfg = load_config()
     if initial_cfg.get("low_priority", True):
@@ -6106,6 +6373,7 @@ if __name__ == "__main__":
     root.withdraw()
     root.report_callback_exception = _log_exc
     engine = DictationEngine(root, cfg=initial_cfg)
+    _start_show_watcher(lambda: engine.ui(engine.open_settings), engine._stop_evt)
     engine.start_hotkey_listener()
     engine.start_tray()
     root.after(80, engine.pump)
