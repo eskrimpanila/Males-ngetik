@@ -1,6 +1,13 @@
 import os
 import sys
 
+# Privasi & Mode Offline: matikan telemetri & token implisit Hugging Face SEBELUM modul lain diimpor
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+os.environ["DO_NOT_TRACK"] = "1"
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 # --- FIX #1: build --noconsole membuat sys.stdout/stderr = None. Library seperti tqdm
 # (dipakai saat download model Whisper) langsung crash kalau menulis ke None atau cp1252.
 if sys.stdout is None:
@@ -21,6 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
+from urllib.parse import urlparse
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
 
@@ -99,9 +107,69 @@ if os.name == "nt":
 
         _K32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         _K32.WaitForSingleObject.restype = wintypes.DWORD
+
+        _U32.OpenClipboard.argtypes = [wintypes.HWND]
+        _U32.OpenClipboard.restype = wintypes.BOOL
+
+        _U32.CloseClipboard.argtypes = []
+        _U32.CloseClipboard.restype = wintypes.BOOL
+
+        _U32.EmptyClipboard.argtypes = []
+        _U32.EmptyClipboard.restype = wintypes.BOOL
+
+        _U32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        _U32.SetClipboardData.restype = wintypes.HANDLE
+
+        _U32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        _U32.RegisterClipboardFormatW.restype = wintypes.UINT
+
+        _K32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        _K32.GlobalAlloc.restype = wintypes.HGLOBAL
+
+        _K32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        _K32.GlobalLock.restype = wintypes.LPVOID
+
+        _K32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        _K32.GlobalUnlock.restype = wintypes.BOOL
+
+        _K32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        _K32.GlobalFree.restype = wintypes.HGLOBAL
     except Exception:
         _U32 = None
         _K32 = None
+
+
+_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+
+def _apply_offline_env(offline):
+    """Sinkronkan flag offline Hugging Face di environment & modul huggingface_hub (jika sudah terimpor)."""
+    flag = bool(offline)
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    os.environ["DO_NOT_TRACK"] = "1"
+    if flag:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    else:
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ.pop("TRANSFORMERS_OFFLINE", None)
+    hc = sys.modules.get("huggingface_hub.constants")
+    if hc is not None:
+        try:
+            hc.HF_HUB_OFFLINE = flag
+        except Exception:
+            pass
+
+
+def is_loopback_url(url):
+    """True hanya jika URL memakai http/https menuju loopback lokal (127.0.0.1 / localhost / ::1)."""
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").strip().lower()
+        return parsed.scheme in ("http", "https") and host in _LOOPBACK_HOSTS
+    except Exception:
+        return False
 
 
 _INSTANCE_MUTEX = None
@@ -413,6 +481,7 @@ DEFAULT_CONFIG = {
     "hotkey": {"type": "key", "vk": 0x91, "label": "Scroll Lock"},  # 1 tombol apa saja
     "trigger_mode": "push_to_talk",  # "push_to_talk" atau "toggle"
     "whisper_model": "large-v3-turbo",  # nama model ATAU folder lokal (mis. "models/whisper-turbo")
+    "offline_mode": True,  # 100% offline: paksa model lokal/cache & blokir semua koneksi keluar selain loopback
     "whisper_device": "cuda",  # "cuda", "cpu"
     "whisper_compute": "int8_float16",  # "float16" = paling akurat tapi lebih berat
     "perf_profile": "seimbang",  # hemat | seimbang | akurat (lihat PRESETS)
@@ -1217,6 +1286,7 @@ def load_config():
         merged["auto_sensitivity"] = bool(merged.get("auto_sensitivity", True))
         merged["input_sensitivity"] = _clamp_sensitivity(merged.get("input_sensitivity", -45))
         merged["auto_gain"] = bool(merged.get("auto_gain", False))
+        merged["offline_mode"] = bool(merged.get("offline_mode", True))
         merged["cadel_mode"] = bool(merged.get("cadel_mode", True))
         merged["game_glossary_enabled"] = bool(merged.get("game_glossary_enabled", True))
         merged["game_glossary_fuzzy"] = bool(merged.get("game_glossary_fuzzy", True))
@@ -1304,11 +1374,78 @@ def save_config(cfg):
             raise
 
 
-# ---------------- Clipboard aman ----------------
+# ---------------- Clipboard aman (privasi Win32: bebas History & Cloud Sync) ----------------
+
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE_ZEROINIT = 0x0042  # GMEM_MOVEABLE | GMEM_ZEROINIT
+_CLIP_PRIVACY_FMTS = None
+
+
+def _get_clip_privacy_formats():
+    global _CLIP_PRIVACY_FMTS
+    if _CLIP_PRIVACY_FMTS is not None:
+        return _CLIP_PRIVACY_FMTS
+    if _U32 is None:
+        return ()
+    fmts = []
+    for name, payload in (
+        ("ExcludeClipboardContentFromMonitorProcessing", b"\x01\x00\x00\x00"),
+        ("CanIncludeInClipboardHistory", b"\x00\x00\x00\x00"),
+        ("CanUploadClipboardDataToCloud", b"\x00\x00\x00\x00"),
+    ):
+        fid = int(_U32.RegisterClipboardFormatW(name) or 0)
+        if fid:
+            fmts.append((fid, payload))
+    _CLIP_PRIVACY_FMTS = tuple(fmts)
+    return _CLIP_PRIVACY_FMTS
+
+
+def _win32_set_clip_bytes(fmt, raw_bytes):
+    hmem = _K32.GlobalAlloc(_GMEM_MOVEABLE_ZEROINIT, len(raw_bytes))
+    if not hmem:
+        return False
+    ptr = _K32.GlobalLock(hmem)
+    if not ptr:
+        _K32.GlobalFree(hmem)
+        return False
+    try:
+        ctypes.memmove(ptr, raw_bytes, len(raw_bytes))
+    finally:
+        _K32.GlobalUnlock(hmem)
+    if not _U32.SetClipboardData(fmt, hmem):
+        _K32.GlobalFree(hmem)
+        return False
+    return True
+
+
+def _win32_private_clip_copy(text):
+    """Salin teks ke clipboard Windows + 3 format privasi resmi (cegah Clipboard History Win+V & Cloud Sync)."""
+    if os.name != "nt" or _U32 is None or _K32 is None:
+        return False
+    if not _U32.OpenClipboard(None):
+        return False
+    try:
+        if not _U32.EmptyClipboard():
+            return False
+        raw_text = (("" if text is None else str(text)) + "\x00").encode("utf-16-le")
+        if not _win32_set_clip_bytes(_CF_UNICODETEXT, raw_text):
+            return False
+        for fid, payload in _get_clip_privacy_formats():
+            _win32_set_clip_bytes(fid, payload)
+        return True
+    finally:
+        _U32.CloseClipboard()
+
 
 def _clip_copy(text, retries=3):
     for i in range(retries):
         try:
+            if os.name == "nt" and _U32 is not None and _K32 is not None:
+                if _win32_private_clip_copy(text):
+                    return True
+                if i < retries - 1:
+                    time.sleep(0.05)
+                    continue
             pyperclip.copy(text)
             return True
         except Exception as e:
@@ -2955,6 +3092,7 @@ class LlamaManager:
     def __init__(self):
         self.threads = 4
         self.low_priority = True
+        self.offline_mode = True
         self.proc = None
         self.current_model = None
         self.ready = False
@@ -2968,6 +3106,17 @@ class LlamaManager:
         if sess is None:
             sess = _get_requests().Session()
             sess.trust_env = False  # jangan lewat proxy sistem; ini koneksi localhost
+            orig_request = sess.request
+
+            def _guarded_request(method, url, *args, **kwargs):
+                if self.offline_mode and not is_loopback_url(url):
+                    write_log(f"Diblokir (Mode Offline): percobaan koneksi HTTP keluar ke '{url}'")
+                    raise ConnectionError(f"Mode 100% Offline aktif: koneksi keluar ke '{url}' diblokir.")
+                if self.offline_mode and "allow_redirects" not in kwargs:
+                    kwargs["allow_redirects"] = False
+                return orig_request(method, url, *args, **kwargs)
+
+            sess.request = _guarded_request
             self._http_local.session = sess
             with self.lock:
                 self._http_sessions.append(sess)
@@ -3527,8 +3676,11 @@ class DictationEngine:
         self._watch_evt = threading.Event()
         self._watching = False
         self._stop_evt = threading.Event()
+        self._whisper_err_msg = ""
         self.llama.threads = int(self.cfg.get("llama_threads", 4))
         self.llama.low_priority = bool(self.cfg.get("low_priority", True))
+        self.llama.offline_mode = bool(self.cfg.get("offline_mode", True))
+        _apply_offline_env(self.llama.offline_mode)
         self._sync_hot_cfg()
 
         startup_lines = ["=== Aplikasi dimulai ==="]
@@ -3628,6 +3780,8 @@ class DictationEngine:
         if self._sleeping:
             return "Tidur: VRAM bebas (tekan hotkey untuk bangun)"
         if self.whisper is None:
+            if getattr(self, "_whisper_err_msg", ""):
+                return "Mode Offline: model lokal belum ada (cek Pengaturan/log)"
             return "Gagal memuat Whisper (cek dictation.log)"
         live = "Live" if self.cfg.get("live_mode", True) else "Batch"
         if live == "Live" and self._polish_enabled():
@@ -3954,9 +4108,22 @@ class DictationEngine:
                 self._set_tray_status(self._ready_text())
 
     # ---- Whisper ----
-    def _model_ref(self):
-        name = self.cfg.get("whisper_model", "large-v3-turbo")
-        for p in (os.path.join(BASE_DIR, name), name):
+    def _model_ref(self, model_name=None):
+        """Prioritaskan folder model lokal (portable/air-gapped):
+        1) <BASE_DIR>/models/<whisper_model>
+        2) <BASE_DIR>/<whisper_model>
+        3) path absolut/relatif <whisper_model>
+        4) nama model di cache lokal Hugging Face (local_files_only=True saat offline_mode=True).
+        """
+        name = str(model_name if model_name is not None else self.cfg.get("whisper_model", "large-v3-turbo") or "").strip()
+        if not name:
+            name = "large-v3-turbo"
+        candidates = []
+        if not os.path.isabs(name):
+            candidates.append(os.path.join(BASE_DIR, "models", name))
+            candidates.append(os.path.join(BASE_DIR, name))
+        candidates.append(name)
+        for p in candidates:
             if os.path.isdir(p):
                 return p, True
         return name, False
@@ -3974,9 +4141,10 @@ class DictationEngine:
                 self._set_tray_status(self._ready_text())
             self._notify(f"Siap ({self.whisper_device.upper()}). Mic: {self._current_mic_name()}")
         else:
+            err_msg = getattr(self, "_whisper_err_msg", "")
             if not self.session:
-                self._set_tray_status("Gagal memuat Whisper (cek dictation.log)", recording=False)
-            self._notify("Whisper gagal dimuat. Lihat dictation.log")
+                self._set_tray_status(self._ready_text(), recording=False)
+            self._notify(err_msg or "Whisper gagal dimuat. Lihat dictation.log")
 
     def _unload_whisper_locked(self):
         """Lepas model dari VRAM/RAM (whisper_lock harus dipegang pemanggil)."""
@@ -4087,7 +4255,12 @@ class DictationEngine:
         try:
             with self.whisper_lock:
                 self._unload_whisper_locked()
-                ref, is_local = self._model_ref()
+                self._whisper_err_msg = ""
+                offline = bool(self.cfg.get("offline_mode", True))
+                _apply_offline_env(offline)
+                want_name = str(self.cfg.get("whisper_model", "large-v3-turbo") or "large-v3-turbo").strip()
+                ref, is_local_dir = self._model_ref(want_name)
+                local_only = True if offline else is_local_dir
                 want = self.cfg.get("whisper_device", "cuda")
                 attempts = []
                 if want != "cpu" and not force_cpu and cuda_ready():
@@ -4096,7 +4269,7 @@ class DictationEngine:
                 whisper_cls = _get_whisper_model_cls()
                 for dev, comp in attempts:
                     try:
-                        write_log(f"Memuat Whisper '{ref}' di {dev}/{comp}...")
+                        write_log(f"Memuat Whisper '{ref}' di {dev}/{comp} (local_files_only={local_only})...")
                         thr = (
                             max(1, int(self.cfg.get("whisper_cpu_threads", 4)))
                             if dev == "cuda"
@@ -4107,7 +4280,7 @@ class DictationEngine:
                             device=dev,
                             compute_type=comp,
                             cpu_threads=thr,
-                            local_files_only=is_local,
+                            local_files_only=local_only,
                         )
                         self.whisper_device = dev
                         write_log(f"Whisper berhasil dimuat di {dev}.")
@@ -4115,10 +4288,24 @@ class DictationEngine:
                     except Exception as e:
                         write_log(f"Gagal memuat Whisper di {dev}: {e}\n{traceback.format_exc()}")
                 try:
-                    self.whisper = whisper_cls("small", device="cpu", compute_type="int8")
+                    small_ref, small_local_dir = self._model_ref("small")
+                    small_local_only = True if offline else small_local_dir
+                    self.whisper = whisper_cls(
+                        small_ref,
+                        device="cpu",
+                        compute_type="int8",
+                        local_files_only=small_local_only,
+                    )
                     self.whisper_device = "cpu"
-                    write_log("Whisper 'small' dimuat di CPU (cadangan).")
+                    write_log(f"Whisper '{small_ref}' dimuat di CPU (cadangan, local_files_only={small_local_only}).")
                 except Exception as e:
+                    if offline:
+                        self._whisper_err_msg = (
+                            f"Mode 100% Offline aktif: model Whisper '{want_name}' belum ada di folder lokal/cache. "
+                            f"Salin folder model ke 'models/{want_name}' (atau atur path lokal di config.json), "
+                            "atau matikan sementara 'Mode 100% Offline' di Pengaturan khusus untuk unduh pertama kali."
+                        )
+                        write_log(self._whisper_err_msg)
                     write_log(f"Gagal total memuat Whisper: {e}\n{traceback.format_exc()}")
                     self.whisper = None
         finally:
@@ -4324,6 +4511,20 @@ class DictationEngine:
         save_config(self.cfg)
         self._notify_settings_sync("game_glossary_enabled")
         self._refresh_tray_menu()
+
+    def set_offline_mode(self, on, persist=True):
+        flag = bool(on)
+        self.cfg["offline_mode"] = flag
+        if hasattr(self, "llama") and self.llama is not None:
+            setattr(self.llama, "offline_mode", flag)
+        _apply_offline_env(flag)
+        if persist:
+            save_config(self.cfg)
+        self._notify_settings_sync("offline_mode")
+        self._refresh_tray_menu()
+        if not flag and self.whisper is None and not self.session:
+            self.request("reload_whisper")
+        return flag
 
     def set_input_device(self, dev):
         was_mon = self._mon_active
@@ -5360,6 +5561,11 @@ class DictationEngine:
                 "Glosarium Game 2026 (anti-typo karakter)",
                 lambda icon, item: self.set_game_glossary(not self.cfg.get("game_glossary_enabled", True)),
                 checked=lambda item: self.cfg.get("game_glossary_enabled", True),
+            ),
+            pystray.MenuItem(
+                "Mode 100% Offline (blokir akses internet)",
+                lambda icon, item: self.set_offline_mode(not self.cfg.get("offline_mode", True)),
+                checked=lambda item: self.cfg.get("offline_mode", True),
             ),
             pystray.MenuItem(
                 "Mode Gelap (Dark Mode)",
@@ -6505,6 +6711,12 @@ class DictationEngine:
             variable=cadel_var,
             text="Mode Cadel & Ejaan A B C (koreksi R/L, S/C/Z, ejaan huruf & akurasi lebih tinggi)",
         ).pack(anchor="w", padx=12, pady=2)
+        offline_var = tk.BooleanVar(value=bool(self.cfg.get("offline_mode", True)))
+        ttk.Checkbutton(
+            frm,
+            variable=offline_var,
+            text="Mode 100% Offline (blokir akses internet — matikan sementara hanya untuk unduh model)",
+        ).pack(anchor="w", padx=12, pady=2)
 
         perf_row = ttk.Frame(frm)
         perf_row.pack(fill="x", padx=12, pady=2)
@@ -6705,6 +6917,8 @@ class DictationEngine:
                 polish_var.set(bool(self.cfg.get("live_ai_polish", True)))
             if field in (None, "game_glossary_enabled"):
                 glos_en_var.set(bool(self.cfg.get("game_glossary_enabled", True)))
+            if field in (None, "offline_mode"):
+                offline_var.set(bool(self.cfg.get("offline_mode", True)))
             if field in (None, "active_profile"):
                 prof_var.set(self.cfg.get("active_profile", "whisper_only"))
             if field in (None, "writing_mode"):
@@ -6772,6 +6986,7 @@ class DictationEngine:
                     if ks and vs:
                         kamus[ks] = vs
             old_sig = (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
+            old_offline = bool(self.cfg.get("offline_mode", True))
             old_prof = self.cfg.get("active_profile", "whisper_only")
             old_models = dict(self.cfg.get("models", {}))
             old_llama_cfg = (self.cfg.get("llama_threads"), self.cfg.get("low_priority"))
@@ -6790,6 +7005,8 @@ class DictationEngine:
             self.cfg["live_mode"] = bool(live_var.get())
             self.cfg["live_ai_polish"] = bool(polish_var.get())
             self.cfg["cadel_mode"] = bool(cadel_var.get())
+            self.cfg["offline_mode"] = bool(offline_var.get())
+            _apply_offline_env(self.cfg["offline_mode"])
             self.cfg["game_glossary_enabled"] = bool(glos_en_var.get())
             self.cfg["game_glossary_fuzzy"] = bool(glos_fuz_var.get())
             self.cfg["game_glossary_packs"] = [k for k, v in pack_vars.items() if v.get()]
@@ -6807,9 +7024,13 @@ class DictationEngine:
             self.cfg["system_prompt"] = prompt_box.get("1.0", "end").strip()
             self.llama.threads = int(self.cfg.get("llama_threads", 4))
             self.llama.low_priority = bool(self.cfg.get("low_priority", True))
+            setattr(self.llama, "offline_mode", bool(self.cfg.get("offline_mode", True)))
             self._sync_hot_cfg()
             save_config(self.cfg)
-            need_whisper_reload = old_sig != (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
+            need_whisper_reload = (
+                old_sig != (self.cfg.get("whisper_compute"), self.cfg.get("whisper_cpu_threads"))
+                or (old_offline and not self.cfg["offline_mode"] and self.whisper is None)
+            )
             new_prof = prof_var.get()
             need_profile_apply = (
                 new_prof != old_prof

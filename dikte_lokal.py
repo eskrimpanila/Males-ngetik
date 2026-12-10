@@ -1,9 +1,17 @@
 import os
-import re
 import sys
+
+# Privasi & Mode Offline: matikan telemetri & token implisit Hugging Face SEBELUM import faster_whisper
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+os.environ["DO_NOT_TRACK"] = "1"
+
+import ctypes
+import re
 import time
 import threading
 import winsound
+from urllib.parse import urlparse
 import numpy as np
 import sounddevice as sd
 import pyperclip
@@ -14,7 +22,8 @@ from pynput import keyboard
 # KONFIGURASI (UBAH SESUAI KEBUTUHAN)
 # ==========================================
 HOTKEY = keyboard.Key.ctrl_r          # Tahan tombol ini untuk bicara (bisa ganti Key.f9, Key.alt_r, dll)
-WHISPER_MODEL = "large-v3-turbo"      # Paling balance: cepat & kuat tebak konteks Indo/Inggris
+WHISPER_MODEL = "large-v3-turbo"      # Nama model cache lokal ATAU folder lokal (mis. "models/large-v3-turbo")
+OFFLINE_MODE = True                   # True = 100% offline (nol akses internet, hanya lokal/cache & localhost)
 LANGUAGE = "id"                       # "id" tetap bisa nangkep istilah Inggris yang nyempil
 SAMPLE_RATE = 16000
 
@@ -44,6 +53,22 @@ ENABLE_BEEP = True                    # Bunyi tipis tanda mulai & selesai rekam
 _DLL_DIR_HANDLES = []
 _HTTP_LOCAL = threading.local()
 _VK_V = keyboard.KeyCode.from_vk(0x56)
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+if OFFLINE_MODE:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+
+def is_loopback_url(url: str) -> bool:
+    """True hanya jika URL memakai http/https menuju loopback lokal (127.0.0.1 / localhost / ::1)."""
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").strip().lower()
+        return parsed.scheme in ("http", "https") and host in _LOOPBACK_HOSTS
+    except Exception:
+        return False
 
 
 def _get_http_session():
@@ -51,6 +76,16 @@ def _get_http_session():
     if sess is None:
         sess = requests.Session()
         sess.trust_env = False  # bypass proxy sistem untuk localhost
+        orig_request = sess.request
+
+        def _guarded_request(method, url, *args, **kwargs):
+            if OFFLINE_MODE and not is_loopback_url(url):
+                raise ConnectionError(f"Mode 100% Offline aktif: koneksi keluar ke '{url}' diblokir.")
+            if OFFLINE_MODE and "allow_redirects" not in kwargs:
+                kwargs["allow_redirects"] = False
+            return orig_request(method, url, *args, **kwargs)
+
+        sess.request = _guarded_request
         _HTTP_LOCAL.session = sess
     return sess
 
@@ -81,17 +116,45 @@ register_nvidia_dlls()
 from faster_whisper import WhisperModel
 
 
+def resolve_model_ref(model_name: str = None):
+    """Prioritaskan folder model lokal: <dir>/models/<name>, <dir>/<name>, path absolut, lalu cache HF lokal."""
+    name = str(model_name if model_name is not None else WHISPER_MODEL or "").strip() or "large-v3-turbo"
+    cands = []
+    if not os.path.isabs(name):
+        cands.append(os.path.join(_SCRIPT_DIR, "models", name))
+        cands.append(os.path.join(_SCRIPT_DIR, name))
+    cands.append(name)
+    for p in cands:
+        if os.path.isdir(p):
+            return p, True
+    return name, False
+
+
 def load_whisper():
-    print(f"[INIT] Memuat Whisper '{WHISPER_MODEL}' (download otomatis saat pertama kali)...")
+    if OFFLINE_MODE:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    ref, is_local_dir = resolve_model_ref(WHISPER_MODEL)
+    local_only = True if OFFLINE_MODE else is_local_dir
+    print(f"[INIT] Memuat Whisper '{ref}' (offline={OFFLINE_MODE}, local_files_only={local_only})...")
     try:
-        model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
+        model = WhisperModel(ref, device="cuda", compute_type="float16", local_files_only=local_only)
         print("[INIT] Whisper aktif di GPU (CUDA).")
         return model
     except Exception as e:
         print(f"[WARN] GPU gagal dimuat ({e}), beralih ke CPU...")
-        model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-        print("[INIT] Whisper aktif di CPU.")
-        return model
+        try:
+            model = WhisperModel(ref, device="cpu", compute_type="int8", local_files_only=local_only)
+            print("[INIT] Whisper aktif di CPU.")
+            return model
+        except Exception as e2:
+            if OFFLINE_MODE:
+                print(
+                    f"[ERROR] Mode 100% Offline aktif: model '{WHISPER_MODEL}' tidak ditemukan di lokal/cache.\n"
+                    f"        Salin folder model ke 'models/{WHISPER_MODEL}', arahkan WHISPER_MODEL ke folder lokal,\n"
+                    "        atau ubah OFFLINE_MODE = False sementara khusus untuk download pertama kali."
+                )
+            raise e2
 
 
 def beep(freq, duration_ms):
@@ -142,13 +205,81 @@ def polish_with_lm_studio(raw_text: str) -> str:
         return raw_text
 
 
+def _win32_private_clip_copy(text: str) -> bool:
+    """Salin teks ke clipboard Windows + 3 flag privasi resmi (blokir Clipboard History Win+V & Cloud Sync)."""
+    if os.name != "nt":
+        return False
+    try:
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32.OpenClipboard.argtypes = [wintypes.HWND]; u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []; u32.CloseClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.argtypes = []; u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]; u32.SetClipboardData.restype = wintypes.HANDLE
+        u32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]; u32.RegisterClipboardFormatW.restype = wintypes.UINT
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]; k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]; k32.GlobalLock.restype = wintypes.LPVOID
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]; k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GlobalFree.argtypes = [wintypes.HGLOBAL]; k32.GlobalFree.restype = wintypes.HGLOBAL
+
+        def _set_bytes(fmt, raw):
+            hmem = k32.GlobalAlloc(0x0042, len(raw))
+            if not hmem:
+                return False
+            ptr = k32.GlobalLock(hmem)
+            if not ptr:
+                k32.GlobalFree(hmem)
+                return False
+            try:
+                ctypes.memmove(ptr, raw, len(raw))
+            finally:
+                k32.GlobalUnlock(hmem)
+            if not u32.SetClipboardData(fmt, hmem):
+                k32.GlobalFree(hmem)
+                return False
+            return True
+
+        if not u32.OpenClipboard(None):
+            return False
+        try:
+            if not u32.EmptyClipboard():
+                return False
+            raw_text = (("" if text is None else str(text)) + "\x00").encode("utf-16-le")
+            if not _set_bytes(13, raw_text):  # CF_UNICODETEXT
+                return False
+            for name, payload in (
+                ("ExcludeClipboardContentFromMonitorProcessing", b"\x01\x00\x00\x00"),
+                ("CanIncludeInClipboardHistory", b"\x00\x00\x00\x00"),
+                ("CanUploadClipboardDataToCloud", b"\x00\x00\x00\x00"),
+            ):
+                fid = int(u32.RegisterClipboardFormatW(name) or 0)
+                if fid:
+                    _set_bytes(fid, payload)
+            return True
+        finally:
+            u32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _clip_copy(text: str):
+    for i in range(3):
+        if _win32_private_clip_copy(text):
+            return
+        if i < 2:
+            time.sleep(0.05)
+    pyperclip.copy(text)
+
+
 def paste_to_cursor(text: str):
     old_clip = None
     try:
         old_clip = pyperclip.paste()
     except Exception:
         pass
-    pyperclip.copy(text)
+    _clip_copy(text)
     time.sleep(0.05)
     kb = keyboard.Controller()
     with kb.pressed(keyboard.Key.ctrl):
@@ -157,7 +288,7 @@ def paste_to_cursor(text: str):
     if old_clip is not None:
         time.sleep(0.4)
         try:
-            pyperclip.copy(old_clip)
+            _clip_copy(old_clip)
         except Exception:
             pass
 
