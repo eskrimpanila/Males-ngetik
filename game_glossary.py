@@ -314,7 +314,7 @@ _PROTECTED_COMMON_WORDS = frozenset((
     # Kata percakapan santai / slang Indonesia & imbuhan umum yang sering salah terpelajari oleh auto-learn
     "gak", "enggak", "nggak", "ngga", "ndak", "udah", "belom", "kalo", "karna", "emang", "memang",
     "cuman", "doang", "gimana", "ngapain", "bener", "pinter", "seger", "kek", "kayak", "kaya",
-    "kali", "kain", "memuji", "puji", "baju", "celana", "sepatu", "topi", "kunci", "pintu", "meja",
+    "entah", "kali", "kain", "memuji", "puji", "baju", "celana", "sepatu", "topi", "kunci", "pintu", "meja",
     "kursi", "lampu", "jam", "buku", "pena", "tas", "dompet", "gelas", "piring", "sendok", "garpu",
     "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh",
     "seratus", "seribu", "ribu", "juta", "puluh", "ratus", "cuy", "bro", "bang", "mbak", "guys", "gaes",

@@ -36,7 +36,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='PrivateDictation',
+    name='Males Ngetik',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -47,6 +47,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version='version_info.txt',
     icon=['app_icon.ico'],
 )
 coll = COLLECT(
@@ -56,5 +57,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='PrivateDictation',
+    name='Males Ngetik',
 )

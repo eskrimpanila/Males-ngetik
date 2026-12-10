@@ -34,6 +34,7 @@ LOG_PATH = os.path.join(BASE_DIR, "dictation.log")
 LLAMA_SERVER_EXE = os.path.join(BASE_DIR, "llama_bin", "llama-server.exe")
 LLAMA_PORT = 8089
 TARGET_SR = 16000
+APP_NAME = "Males Ngetik"
 
 _CFG_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
@@ -105,10 +106,10 @@ if os.name == "nt":
 
 _INSTANCE_MUTEX = None
 _SHOW_EVENT = None
-_SHOW_EVENT_NAME = "Local\\PrivateDictationShowSettingsEvent"
+_SHOW_EVENT_NAME = "Local\\MalesNgetikShowSettingsEvent"
 
 
-def _acquire_single_instance(name="Local\\PrivateDictationSingleInstanceMutex"):
+def _acquire_single_instance(name="Local\\MalesNgetikSingleInstanceMutex"):
     """Pastikan hanya 1 instance aplikasi berjalan (cegah double-hook & pengetikan ganda)."""
     global _INSTANCE_MUTEX
     if _K32 is None:
@@ -443,6 +444,8 @@ DEFAULT_CONFIG = {
     "game_glossary_packs": list(game_glossary.DEFAULT_GLOSSARY_PACKS),
     "custom_game_terms": "",  # nama karakter/istilah game tambahan buatan pengguna (pisahkan koma/baris baru)
     "articulation_auto_learn": False,  # otomatis simpan pola salah-dengar dari Cek Artikulasi ke Kamus Koreksi
+    "speech_style": "alami",  # "alami" | "santai_gua" | "santai_aku" | "rapi_formal"
+    "style_examples": [],  # contoh kalimat gaya bahasa sehari-hari hasil latihan pengguna (maks 15)
     "hallucination_phrases": [  # kalimat 'pamungkas video' yang sering dikarang Whisper saat hening/noise
         "selamat menikmati", "selamat menyaksikan", "selamat menonton",
         "terima kasih telah menonton", "terima kasih sudah menonton",
@@ -491,6 +494,81 @@ MODE_HINTS = {
     "narasi": "Mode penulisan: NARASI. Tulis sebagai kalimat narasi yang mengalir, pertahankan semua isi.",
     "dialog": 'Mode penulisan: DIALOG. Tulis ucapan tokoh dalam tanda kutip dua ("..."), tiap pembicara baris baru.',
 }
+
+SPEECH_STYLES = (
+    ("alami", "Alami (Persis Ucapan)"),
+    ("santai_gua", "Santai Harian (gua / gak / ntar)"),
+    ("santai_aku", "Santai Akrab (aku / gak)"),
+    ("rapi_formal", "Rapi / Semi-Formal"),
+)
+_VALID_SPEECH_STYLES = frozenset(k for k, _ in SPEECH_STYLES)
+SPEECH_STYLE_MAPS = {
+    "alami": {},
+    "santai_gua": {
+        "gue": "gua",
+        "enggak": "gak",
+        "nggak": "gak",
+        "ngga": "gak",
+        "ndak": "gak",
+    },
+    "santai_aku": {
+        "enggak": "gak",
+        "nggak": "gak",
+        "ngga": "gak",
+        "ndak": "gak",
+    },
+    "rapi_formal": {
+        "gak": "tidak",
+        "nggak": "tidak",
+        "ngga": "tidak",
+        "enggak": "tidak",
+        "ndak": "tidak",
+        "udah": "sudah",
+        "belom": "belum",
+        "kalo": "kalau",
+        "gimana": "bagaimana",
+        "emang": "memang",
+        "cuman": "cuma",
+        "bener": "benar",
+        "karna": "karena",
+    },
+}
+SPEECH_STYLE_PROMPT_HINTS = {
+    "alami": "Gaya bahasa: ALAMI. Pertahankan pilihan kata dan gaya bicara sehari-hari pengguna apa adanya.",
+    "santai_gua": (
+        "Gaya bahasa: SANTAI HARIAN (gua/lu/gak/ntar/udah). Pertahankan gaya ngobrol santai pengguna "
+        "(jangan ubah menjadi bahasa kaku/formal seperti 'saya/tidak/nanti')."
+    ),
+    "santai_aku": (
+        "Gaya bahasa: SANTAI AKRAB (aku/kamu/gak/udah). Pertahankan gaya santai akrab pengguna "
+        "(jangan ubah menjadi bahasa kaku/formal)."
+    ),
+    "rapi_formal": (
+        "Gaya bahasa: RAPI / SEMI-FORMAL. Rapikan kata terlalu informal menjadi bahasa Indonesia yang sopan dan rapi "
+        "tanpa mengubah makna asli."
+    ),
+}
+_KNOWN_STYLE_PAIRS = frozenset((
+    ("gue", "gua"), ("gua", "gue"), ("saya", "gua"), ("saya", "aku"), ("aku", "gua"), ("aku", "saya"),
+    ("kamu", "lu"), ("kamu", "lo"), ("anda", "kamu"), ("anda", "lu"), ("lu", "lo"), ("lo", "lu"),
+    ("tidak", "gak"), ("tidak", "ga"), ("tidak", "nggak"), ("enggak", "gak"), ("enggak", "ga"),
+    ("nggak", "gak"), ("nggak", "ga"), ("ngga", "gak"), ("ndak", "gak"), ("gak", "tidak"), ("nggak", "tidak"),
+    ("nanti", "ntar"), ("nanti", "tar"), ("ntar", "nanti"), ("sebentar", "bentar"), ("bentar", "sebentar"),
+    ("sudah", "udah"), ("udah", "sudah"), ("belum", "belom"), ("belom", "belum"),
+    ("kalau", "kalo"), ("kalo", "kalau"), ("bagaimana", "gimana"), ("gimana", "bagaimana"),
+    ("memang", "emang"), ("emang", "memang"), ("benar", "bener"), ("bener", "benar"),
+    ("karena", "karna"), ("karna", "karena"), ("cuma", "cuman"), ("cuman", "cuma"), ("hanya", "cuma"),
+    ("tetapi", "tapi"), ("tapi", "tetapi"), ("mengapa", "kenapa"), ("kenapa", "mengapa"),
+    ("seperti", "kayak"), ("seperti", "kaya"), ("kayak", "seperti"), ("saja", "aja"), ("aja", "saja"),
+    ("banget", "sangat"), ("sangat", "banget"), ("dong", "donk"), ("oke", "ok"), ("iya", "ya"),
+    ("buat", "untuk"), ("untuk", "buat"), ("pakai", "pake"), ("pake", "pakai"),
+    ("kasih", "kasi"), ("bilang", "ngomong"), ("bikin", "buat"), ("biar", "agar"), ("sama", "ama"),
+))
+_HOTWORD_SLANG_SKIP = frozenset((
+    "gua", "gue", "gak", "nggak", "ngga", "ndak", "ntar", "udah", "belom", "kalo",
+    "gimana", "emang", "cuman", "bener", "karna", "lu", "lo", "aja", "dong", "sih",
+    "kok", "nih", "tuh", "yah", "deh", "banget", "bentar", "pake", "kayak",
+))
 REFUSAL_MARKERS = [
     "maaf", "tidak dapat membantu", "tidak bisa membantu", "saya tidak dapat",
     "as an ai", "i can't", "i cannot", "i'm sorry",
@@ -775,6 +853,7 @@ ARTICULATION_PROMPTS = (
     ("Ejaan Huruf (A B C)", "Ejaan huruf A B C D E F G dan H I J K L M N."),
     ("Vokal & Akhiran (H / N / R / L)", "Ejaan huruf, pilihan bahasa, kesalahan ketik, dan pengaturan mikrofon sudah rapi."),
     ("Karakter Game 2026", "Saya mau gacha Mavuika, Neuvillette, Cartethyia, dan Castorice di banner terbaru."),
+    ("Gaya Santai Sehari-hari", "Ntar gua kabarin lagi ya, soalnya lagi gak sempat beliin sekarang, gws buat kamu."),
     ("Kalimat Cepat & Konsonan", "Tolong kirim laporan proyek komputer sekarang, jangan sampai terlambat."),
 )
 
@@ -830,6 +909,131 @@ def extract_articulation_corrections(res, existing_kamus=None):
             continue
         learned[h_key] = target_val
         learned_vals.add(t_low)
+    return learned
+
+
+def extract_training_corrections(heard_text, corrected_text, existing_kamus=None):
+    """Ekstrak pola koreksi pribadi dari hasil edit pengguna ('Edit & Latih AI'):
+    - Mendukung penyesuaian gaya bahasa harian (mis. 'gue'->'gua', 'nanti'->'ntar', 'tidak'->'gak'),
+    - Salah-dengar fonetik/cadel & nama orang (mis. 'maliin'->'beliin', 'chanta'->'Chandra', 'yws'->'gws'),
+    - Kata terpecah 2->1 ('ngak alin'->'ngakali') & kata menyatu 1->2 ('dirumah'->'di rumah'),
+    - Penjaga anti-siklus & menolak penulisan ulang kalimat yang sama sekali tidak berkaitan.
+    """
+    h_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", heard_text or "") if _norm(w)]
+    c_raw = [w for w in re.findall(r"[A-Za-z0-9\-']+", corrected_text or "") if _norm(w)]
+    if not h_raw or not c_raw:
+        return {}
+    h_norm = [_norm(w) for w in h_raw]
+    c_norm = [_norm(w) for w in c_raw]
+    existing = {str(k).strip().lower(): str(v).strip() for k, v in (existing_kamus or {}).items() if str(k).strip()}
+    existing_vals = {v.lower() for v in existing.values() if v}
+    glos = game_glossary.get_compiled_glossary(game_glossary.DEFAULT_GLOSSARY_PACKS)
+    learned = {}
+    learned_vals = set()
+
+    def _safe_add(src_key, dst_val):
+        kk = str(src_key).strip().lower()
+        vv = str(dst_val).strip()
+        if not kk or not vv or kk == vv:
+            return
+        v_low = vv.lower()
+        if v_low != kk and (v_low in existing or kk in existing_vals or v_low in learned or kk in learned_vals):
+            return
+        if existing.get(kk) == vv:
+            return
+        learned[kk] = vv
+        learned_vals.add(v_low)
+
+    def _target_case(cw, cn, pos, hw=""):
+        canon_hit = glos.exact_canon.get(cn)
+        if canon_hit:
+            return canon_hit
+        if (
+            pos == 0
+            and cw[:1].isupper()
+            and cw[1:].islower()
+            and not hw[:1].isupper()
+            and cn in game_glossary._PROTECTED_COMMON_WORDS
+        ):
+            return cw.lower()
+        return cw
+
+    sm = difflib.SequenceMatcher(None, h_norm, c_norm)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            for off in range(i2 - i1):
+                hw = h_raw[i1 + off]
+                cw = c_raw[j1 + off]
+                cn = c_norm[j1 + off]
+                if len(cn) < 2 or hw == cw:
+                    continue
+                is_acronym = len(cw) >= 2 and cw.isupper() and not hw.isupper()
+                is_proper = (
+                    (j1 + off) > 0
+                    and cw[:1].isupper()
+                    and not hw[:1].isupper()
+                    and cn not in game_glossary._PROTECTED_COMMON_WORDS
+                )
+                if is_acronym or is_proper:
+                    _safe_add(cn, cw)
+        elif op == "replace":
+            hs = h_raw[i1:i2]
+            cs = c_raw[j1:j2]
+            hi, ci = 0, 0
+            while hi < len(hs) and ci < len(cs):
+                hw, cw = hs[hi], cs[ci]
+                hn, cn = _norm(hw), _norm(cw)
+                sim11 = difflib.SequenceMatcher(None, hn, cn).ratio() if (hn and cn) else 0.0
+                # 1. Cek pecah 2->1 ('ngak alin' -> 'ngakali')
+                if hi + 1 < len(hs):
+                    hn2 = _norm(hs[hi + 1])
+                    joined_h = hn + hn2
+                    if len(joined_h) >= 4 and len(cn) >= 4:
+                        sim21 = difflib.SequenceMatcher(None, joined_h, cn).ratio()
+                        if sim21 >= 0.65 and sim21 >= sim11 + 0.12:
+                            _safe_add(f"{hn} {hn2}", _target_case(cw, cn, j1 + ci, hw))
+                            hi += 2
+                            ci += 1
+                            continue
+                # 2. Cek gabung 1->2 ('dirumah' -> 'di rumah')
+                if ci + 1 < len(cs):
+                    cn2 = _norm(cs[ci + 1])
+                    joined_c = cn + cn2
+                    if len(hn) >= 4 and len(joined_c) >= 4:
+                        sim12 = difflib.SequenceMatcher(None, hn, joined_c).ratio()
+                        if sim12 >= 0.72 and sim12 >= sim11 + 0.12:
+                            c0 = _target_case(cw, cn, j1 + ci, hw)
+                            _safe_add(hn, f"{c0} {cs[ci + 1]}")
+                            hi += 1
+                            ci += 2
+                            continue
+                # 3. Koreksi 1->1 (pasangan gaya bahasa harian / salah-dengar fonetik / nama orang)
+                if hn and cn and hn != cn and len(hn) >= 2 and len(cn) >= 2:
+                    is_known = (hn, cn) in _KNOWN_STYLE_PAIRS
+                    ok = is_known
+                    if not ok:
+                        p_sim = difflib.SequenceMatcher(
+                            None,
+                            game_glossary._phonetic_key(hn, cadel=True),
+                            game_glossary._phonetic_key(cn, cadel=True),
+                        ).ratio()
+                        if len(hn) <= 3:
+                            ok = sim11 >= 0.55 or p_sim >= 0.65
+                        elif abs(len(hn) - len(cn)) <= max(3, len(cn) // 2):
+                            ok = sim11 >= 0.50 or (p_sim >= 0.65 and sim11 >= 0.35)
+                            # Jangan buat aturan dari dua kata umum yang kebetulan beda arti (mis. 'kabar'->'makan')
+                            if ok and hn in game_glossary._PROTECTED_COMMON_WORDS and cn in game_glossary._PROTECTED_COMMON_WORDS and sim11 < 0.72:
+                                ok = False
+                    if ok:
+                        _safe_add(hn, _target_case(cw, cn, j1 + ci, hw))
+                # Bila panjang sisa tidak sama dan kata saat ini tidak cocok, coba selaraskan sisi yang lebih panjang
+                if (len(hs) - hi) > (len(cs) - ci) and sim11 < 0.40 and (hn, cn) not in _KNOWN_STYLE_PAIRS:
+                    hi += 1
+                elif (len(cs) - ci) > (len(hs) - hi) and sim11 < 0.40 and (hn, cn) not in _KNOWN_STYLE_PAIRS:
+                    ci += 1
+                else:
+                    hi += 1
+                    ci += 1
     return learned
 
 
@@ -1019,6 +1223,20 @@ def load_config():
         merged["game_glossary_packs"] = game_glossary.valid_glossary_packs(merged.get("game_glossary_packs"))
         merged["custom_game_terms"] = str(merged.get("custom_game_terms") or "")
         merged["articulation_auto_learn"] = bool(merged.get("articulation_auto_learn", False))
+        st_val = str(merged.get("speech_style") or "alami").strip().lower()
+        merged["speech_style"] = st_val if st_val in _VALID_SPEECH_STYLES else "alami"
+        raw_ex = merged.get("style_examples")
+        if isinstance(raw_ex, list):
+            clean_ex, seen_ex = [], set()
+            for s in raw_ex:
+                if isinstance(s, str):
+                    st = s.strip()
+                    if st and len(st) <= 240 and st.lower() not in seen_ex:
+                        seen_ex.add(st.lower())
+                        clean_ex.append(st)
+            merged["style_examples"] = clean_ex[-15:]
+        else:
+            merged["style_examples"] = []
         merged["slider_color"] = _valid_hex_color(merged.get("slider_color"), "#5865F2")
         merged["level_color"] = _valid_hex_color(merged.get("level_color"), "#23A55A")
         merged["dark_mode"] = bool(merged.get("dark_mode", True))
@@ -1262,6 +1480,7 @@ _NON_WORD_RE = re.compile(r"\W+")
 _WORD_RE = re.compile(r"\w+")
 _REFUSAL_PATS = tuple(re.compile(r"(?<!\w)" + re.escape(m) + r"(?!\w)") for m in REFUSAL_MARKERS)
 _KAMUS_CACHE = (None, None, None)
+_STYLE_CACHE = (None, None, None)
 _HALLU_CACHE = (None, None)
 _TRAY_ICONS = {}
 
@@ -1294,6 +1513,43 @@ def apply_kamus(text, kamus):
         cache = (sig, entries, pat)
         _KAMUS_CACHE = cache
     _, entries, pat = cache
+
+    def _sub(m):
+        src = m.group(0)
+        dst = entries.get(src.lower(), src)
+        if dst.islower():
+            if len(src) > 1 and src.isupper():
+                return dst.upper()
+            if src[:1].isupper():
+                return dst[:1].upper() + dst[1:]
+        return dst
+
+    return pat.sub(_sub, text)
+
+
+def apply_speech_style(text, style, protected_keys=None):
+    """Sesuaikan gaya bahasa sehari-hari (mis. gue->gua, enggak->gak) tanpa menimpa aturan Kamus Koreksi pengguna."""
+    global _STYLE_CACHE
+    if not text or not style or style == "alami":
+        return text
+    smap = SPEECH_STYLE_MAPS.get(style)
+    if not smap:
+        return text
+    prot = frozenset(str(k).strip().lower() for k in (protected_keys or ()) if str(k).strip())
+    sig = (style, tuple(sorted(prot)))
+    cache = _STYLE_CACHE
+    if cache[0] != sig:
+        entries = {k: v for k, v in smap.items() if k not in prot}
+        if entries:
+            keys = sorted(entries.keys(), key=len, reverse=True)
+            pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)", flags=re.IGNORECASE)
+        else:
+            pat = None
+        cache = (sig, entries, pat)
+        _STYLE_CACHE = cache
+    _, entries, pat = cache
+    if pat is None:
+        return text
 
     def _sub(m):
         src = m.group(0)
@@ -1732,6 +1988,7 @@ BUILTIN_HALLUCINATIONS = (
     "selamat menikmati", "selamat menyaksikan", "selamat menonton",
     "terima kasih telah menonton", "terima kasih sudah menonton",
     "terima kasih telah menonton video ini", "terima kasih sudah menonton video ini",
+    "terima kasih telah menonton sampai akhir", "terima kasih sudah menonton sampai akhir",
     "terima kasih telah menyaksikan", "terima kasih sudah menyaksikan",
     "terima kasih banyak telah menonton", "terima kasih banyak sudah menonton",
     "terima kasih atas perhatiannya", "terimakasih atas perhatiannya",
@@ -1745,8 +2002,10 @@ BUILTIN_HALLUCINATIONS = (
     "like dan subscribe", "like comment subscribe", "like komen subscribe",
     "subscribe channel ini", "klik tombol subscribe",
     "subtitle oleh", "subtitel oleh", "subtitle by", "subtitles by",
+    "transcribed by", "translated by",
     "diterjemahkan oleh", "alih bahasa oleh", "amara org", "amara.org", "sumber youtube",
-    "thanks for watching", "thank you for watching", "please subscribe",
+    "thanks for watching", "thank you for watching", "thank you so much for watching",
+    "thanks for listening", "please subscribe",
     "don't forget to subscribe", "don t forget to subscribe", "see you in the next video", "like and subscribe",
 )
 # Frasa yang dibuang bila berdiri sendiri di audio lemah/hening atau menempel di ujung jeda sunyi
@@ -2021,6 +2280,80 @@ def _strip_overlap_prefix(recent, new, max_k=8, before_commit=None):
     return new
 
 
+def _agree_live_words(prev_new, new, clean_fn=None):
+    """LocalAgreement-2 cerdas untuk LiveSession:
+    1) Bandingkan bentuk pasca-koreksi (_clean_text) agar varian salah-dengar yang sudah tampil sama di pratinjau
+       abu-abu (mis. 'yws' & 'jws' -> 'gws', 'candre' & 'chanta' -> 'chandra') langsung disepakati & diketik.
+    2) Bila Whisper membuang 1 kata gumaman di index 0 prev_new ('eh aku mau' -> 'aku mau makan'),
+       selaraskan dari prev_new[1:] agar kalimat tidak macet menunggu kata berikutnya.
+    3) Dukung kesepakatan bigram/frasa 2-kata yang menyatu pasca-koreksi ('neu'+'filet' & 'neu'+'fillete' -> 'Neuvillette').
+    4) Penjaga konteks multi-kata: bila batas commit/remaining memecah frasa atau ejaan huruf yang berubah bila diketik
+       terpisah ('neu' + 'filet', 'hu' + 'tao', 'a' + 'be'), tahan kata batas agar diketik BERSAMAAN sesuai pratinjau.
+    """
+    if not prev_new or not new:
+        return [], list(new)
+    clean = clean_fn if callable(clean_fn) else (lambda s: s)
+
+    def _cnorm(txt):
+        return _norm(clean(txt))
+
+    # 1. Selaraskan bila 1 kata gumaman di index 0 prev_new hilang pada decode berikutnya
+    p_start = 0
+    if (
+        _cnorm(prev_new[0][2]) != _cnorm(new[0][2])
+        and len(prev_new) >= 2
+        and abs(prev_new[1][0] - new[0][0]) <= 0.35
+        and _cnorm(new[0][2])
+        and _cnorm(prev_new[1][2]) == _cnorm(new[0][2])
+    ):
+        p_start = 1
+
+    # 2. Cocokkan prefiks berurutan (1-kata atau bigram tergabung)
+    commit = []
+    pi = p_start
+    ni = 0
+    while pi < len(prev_new) and ni < len(new):
+        pa, nb = prev_new[pi], new[ni]
+        ca, cb = _cnorm(pa[2]), _cnorm(nb[2])
+        if pi + 1 < len(prev_new) and ni + 1 < len(new):
+            pa2, nb2 = prev_new[pi + 1], new[ni + 1]
+            p_join = _cnorm(f"{pa[2].strip()} {pa2[2].strip()}")
+            n_join = _cnorm(f"{nb[2].strip()} {nb2[2].strip()}")
+            p_sep = _norm(f"{clean(pa[2]).strip()} {clean(pa2[2]).strip()}")
+            n_sep = _norm(f"{clean(nb[2]).strip()} {clean(nb2[2]).strip()}")
+            if p_join and p_join == n_join and (p_join != p_sep or n_join != n_sep):
+                commit.append(nb)
+                commit.append(nb2)
+                pi += 2
+                ni += 2
+                continue
+        if ca == cb:
+            commit.append(nb)
+            pi += 1
+            ni += 1
+        else:
+            break
+
+    remaining = list(new[ni:])
+
+    # 3. Penjaga konteks multi-kata di batas commit / remaining (maks 3 langkah mundur)
+    for _ in range(3):
+        if not commit or not remaining:
+            break
+        tail_c = " ".join(w[2].strip() for w in commit[-3:] if w[2].strip())
+        head_r = " ".join(w[2].strip() for w in remaining[:2] if w[2].strip())
+        if not tail_c or not head_r:
+            break
+        joined = clean(f"{tail_c} {head_r}").strip()
+        separate = f"{clean(tail_c).strip()} {clean(head_r).strip()}".strip()
+        if joined != separate:
+            remaining.insert(0, commit.pop())
+        else:
+            break
+
+    return commit, remaining
+
+
 def _span_rms(span_words, buf):
     if not span_words or buf is None or len(buf) == 0:
         return 0.0
@@ -2118,8 +2451,8 @@ def seg_conf_ok(seg):
     return True
 
 
-VAD_PARAMS = dict(threshold=0.52, min_speech_duration_ms=160, min_silence_duration_ms=350, speech_pad_ms=200)
-VAD_PARAMS_SOFT = dict(threshold=0.38, min_speech_duration_ms=120, min_silence_duration_ms=350, speech_pad_ms=200)
+VAD_PARAMS = dict(threshold=0.48, min_speech_duration_ms=120, min_silence_duration_ms=350, speech_pad_ms=200)
+VAD_PARAMS_SOFT = dict(threshold=0.38, min_speech_duration_ms=110, min_silence_duration_ms=350, speech_pad_ms=200)
 
 
 def collapse_repeats(words, max_rep=3):
@@ -2331,25 +2664,42 @@ class LiveSession(threading.Thread):
         cfg = self.engine.cfg
         interval = _clamp_float(cfg.get("live_interval", 0.8), 0.25, 5.0, 0.8)
         duty = _clamp_float(cfg.get("live_max_duty", 0.5), 0.1, 0.95, 0.5)
+        thr = float(cfg.get("min_voice_rms", 0.01))
         next_step_t = time.time()
+        last_step_t = 0.0
+        last_busy = 0.0
         while not self.stop_evt.is_set():
             try:
                 self._ingest()
                 now = time.time()
-                if (
+                # Bila ada tebakan abu-abu (prev_new) dan pengguna baru jeda hening >= 0.35 dtk, percepat konfirmasi
+                # agar kata segera muncul tanpa harus menunggu pengguna berbicara kalimat berikutnya
+                pause_ready = (
+                    bool(self.prev_new)
+                    and len(self.buf) >= int(0.8 * TARGET_SR)
+                    and len(self.buf) - self.last_len >= int(0.20 * TARGET_SR)
+                    and float(_frame_energy(self.buf[-int(0.35 * TARGET_SR):]).max(initial=0.0)) < thr * thr
+                    and now >= last_step_t + max(0.05, min(interval, 0.40) - last_busy, last_busy * (1.0 / duty - 1.0))
+                )
+                normal_ready = (
                     now >= next_step_t
                     and len(self.buf) >= int(0.8 * TARGET_SR)
                     and len(self.buf) - self.last_len >= int(0.3 * TARGET_SR)
-                ):
+                )
+                if normal_ready or pause_ready:
                     t0 = now
                     self.last_len = len(self.buf)
                     self._step(final=False)
                     busy = time.time() - t0
+                    last_step_t = time.time()
+                    last_busy = busy
                     # GPU tidak boleh dipakai terus-menerus: sisakan waktu istirahat sebanding lamanya decode
-                    next_step_t = time.time() + max(0.05, interval - busy, busy * (1.0 / duty - 1.0))
+                    next_step_t = last_step_t + max(0.05, interval - busy, busy * (1.0 / duty - 1.0))
             except Exception:
                 write_log("Live step error: " + traceback.format_exc())
-                next_step_t = time.time() + interval
+                last_step_t = time.time()
+                last_busy = 0.0
+                next_step_t = last_step_t + interval
             # Pantau audio setiap ~60ms agar meter Input Level halus & antrean audio selalu kecil
             self.stop_evt.wait(0.06)
         try:  # putaran terakhir: ambil semua sisa (termasuk kata yang belum terkonfirmasi)
@@ -2412,13 +2762,13 @@ class LiveSession(threading.Thread):
         # Cek audio BELUM TERKONFIRMASI: kalau hening, jangan panggil Whisper!
         # Hormati min_voice_rms user (tanpa batas paksa 0.015) & longgarkan sedikit saat final agar kata pendek ujung tidak hilang
         commit_cut = min(len(self.buf), max(0, int((self.commit_end + (0.02 if self.committed else 0.0)) * TARGET_SR)))
-        probe_pad = (0.02 if final else 0.10) if self.committed else 0.0
+        probe_pad = (0.02 if final else 0.05) if self.committed else 0.0
         probe_start = min(len(self.buf), int((self.commit_end + probe_pad) * TARGET_SR))
         uncommitted_audio = self.buf[commit_cut:]
         probe_audio = self.buf[probe_start:]
         uncommitted_has_voice = (
             _array_peak(probe_audio) >= thr * 1.5
-            and has_voice(probe_audio, thr, min_frames=2 if final else 4)
+            and has_voice(probe_audio, thr, min_frames=2 if final else 3)
         )
         # JANGAN pernah mem-bypass LocalAgreement-2!
         # Pastikan prev_new minimal mendapat 1x putaran konfirmasi Whisper dulu (cegah kata asli hilang bila GPU sempat lambat);
@@ -2477,7 +2827,13 @@ class LiveSession(threading.Thread):
         cfg_beam = _clamp_int(cfg.get("live_beam", 2), 1, 8, 2)
         if cfg.get("cadel_mode", True) and cfg.get("perf_profile", "seimbang") != "hemat":
             cfg_beam = max(2, cfg_beam)
-        beam = 5 if final else cfg_beam
+        # Saat final=True, bila prev_new sudah mencakup seluruh suara terakhir (tidak ada ucapan baru di belakangnya),
+        # pertahankan beam yang sama agar prediksi abu-abu yang sudah tepat tidak berubah menjadi kata salah saat Stop
+        if final and self.prev_new:
+            tail_after_prev = self.buf[min(len(self.buf), int((max(w[1] for w in self.prev_new) + 0.05) * TARGET_SR)):]
+            beam = cfg_beam if not has_voice(tail_after_prev, thr, min_frames=2) else 5
+        else:
+            beam = 5 if final else cfg_beam
         # Jangan kirim tail teks lama ke initial_prompt (large-v3-turbo rawan memanggil ulang/echo kalimat sebelumnya)
         words = self.engine.transcribe_words(self.buf, "", beam)
         # Buang halusinasi SEBELUM dan SESUDAH drop_unvoiced_words agar frasa yang terpotong sebagian tidak lolos
@@ -2502,13 +2858,8 @@ class LiveSession(threading.Thread):
         if final:
             commit, self.prev_new = new, []
         else:
-            commit = []
-            for a, b in zip(self.prev_new, new):
-                if _norm(a[2]) == _norm(b[2]):
-                    commit.append(b)
-                else:
-                    break
-            self.prev_new = new[len(commit):]
+            clean_fn = getattr(self.engine, "_clean_text", None)
+            commit, self.prev_new = _agree_live_words(self.prev_new, new, clean_fn=clean_fn)
         if self.abandoned.is_set():
             return
         if commit:
@@ -3134,6 +3485,9 @@ class DictationEngine:
         self._art_reset_ui_cb = None
         self._sync_settings_cb = None
         self._last_toggle_req_ts = 0.0
+        self._stopping = False
+        self._live_edit_mode = False
+        self._cancel_live_edit_cb = None
         self._apply_theme_cb = None
         self.live_confirmed = ""
         self.live_tentative = ""
@@ -3244,7 +3598,7 @@ class DictationEngine:
         write_log(f"NOTIF: {msg}")
         try:
             if self.tray:
-                self.tray.notify(msg, "Private Dictation")
+                self.tray.notify(msg, APP_NAME)
         except Exception:
             pass
 
@@ -3297,7 +3651,7 @@ class DictationEngine:
                 if lock:
                     lock.acquire()
                 rec = bool(recording)
-                title = f"Private Dictation ({status_text})"[:127]
+                title = f"{APP_NAME} ({status_text})"[:127]
                 changed = False
                 if self._tray_recording is not rec:
                     tray.icon = create_tray_icon(recording=rec)
@@ -3326,6 +3680,8 @@ class DictationEngine:
 
     # ---- kotak live ----
     def _render_live(self):
+        if getattr(self, "_live_edit_mode", False):
+            return  # jangan timpa teks saat pengguna sedang mengedit di mode 'Edit & Latih AI'
         box = self.live_box
         if box and box.winfo_exists():
             box.config(state="normal")
@@ -3350,7 +3706,11 @@ class DictationEngine:
                 fuzzy=bool(self.cfg.get("game_glossary_fuzzy", True)),
                 cadel=cadel,
             )
-        return apply_kamus(text, self.cfg.get("kamus_koreksi", {}))
+        kamus = self.cfg.get("kamus_koreksi", {})
+        style = self.cfg.get("speech_style", "alami")
+        if style and style != "alami":
+            text = apply_speech_style(text, style, protected_keys=kamus.keys() if isinstance(kamus, dict) else None)
+        return apply_kamus(text, kamus)
 
     def on_live_commit(self, text, test_only):
         text = self._clean_text(text)
@@ -3784,6 +4144,7 @@ class DictationEngine:
                 or lo in seen
                 or lo in game_glossary._PROTECTED_COMMON_WORDS
                 or lo in game_glossary._NO_JOIN_WORDS
+                or lo in _HOTWORD_SLANG_SKIP
             ):
                 continue
             seen.add(lo)
@@ -3874,7 +4235,6 @@ class DictationEngine:
             log_prob_threshold=-0.85,
             compression_ratio_threshold=2.0,
             repetition_penalty=1.0,
-            hallucination_silence_threshold=1.0,
             temperature=0.0,  # deterministik: JANGAN sampling acak 0.2/0.4 yang mengarang kata saat ragu
         )
 
@@ -4083,6 +4443,45 @@ class DictationEngine:
             save_config(self.cfg)
             write_log(f"Pelatihan artikulasi diterapkan ke Kamus: +{len(added)} pola")
         return added
+
+    def set_speech_style(self, style, persist=True):
+        st = str(style or "alami").strip().lower()
+        if st not in _VALID_SPEECH_STYLES:
+            st = "alami"
+        self.cfg["speech_style"] = st
+        if persist:
+            save_config(self.cfg)
+        self._notify_settings_sync("speech_style")
+        return st
+
+    def clear_style_examples(self):
+        self.cfg["style_examples"] = []
+        save_config(self.cfg)
+        write_log("Contoh kalimat gaya bahasa direset")
+
+    def train_from_correction(self, heard_text, corrected_text):
+        """Latih aplikasi dari koreksi pengguna: simpan pola kata ke Kamus & contoh kalimat untuk AI (4B/9B)."""
+        heard = (heard_text or "").strip()
+        corrected = (corrected_text or "").strip()
+        if not corrected:
+            return {}, False
+        pairs = extract_training_corrections(heard, corrected, existing_kamus=self.cfg.get("kamus_koreksi"))
+        added = self.learn_articulation_corrections(pairs) if pairs else {}
+        examples = list(self.cfg.get("style_examples") or [])
+        ex_added = False
+        if len(corrected.split()) >= 2 and len(corrected) <= 240:
+            norm_ex = {s.strip().lower() for s in examples if isinstance(s, str)}
+            if corrected.lower() not in norm_ex:
+                examples.append(corrected)
+                if len(examples) > 15:
+                    examples = examples[-15:]
+                self.cfg["style_examples"] = examples
+                ex_added = True
+        if ex_added:
+            save_config(self.cfg)
+        if added or ex_added:
+            write_log(f"Latihan gaya bahasa tersimpan: +{len(added)} pola kamus, total {len(examples)} contoh")
+        return added, ex_added
 
     def start_articulation_rec(self, dev_cfg=_UNSET):
         """Mulai rekam pendek untuk Cek Artikulasi & Kejernihan Mic lewat pipeline DSP yang sama dengan dikte asli."""
@@ -4359,6 +4758,8 @@ class DictationEngine:
     # ---- controller: SEMUA start/stop lewat satu thread, berurutan (anti-race) ----
     def request(self, *cmd):
         if cmd and cmd[0] in ("toggle", "toggle_test"):
+            if getattr(self, "_stopping", False):
+                return
             now = time.monotonic()
             # Debounce 350ms agar double-click tombol Tes Live / bounce hotkey tidak memicu sesi 0.0 detik
             if now - getattr(self, "_last_toggle_req_ts", 0.0) < 0.35:
@@ -4428,6 +4829,11 @@ class DictationEngine:
                 except Exception:
                     pass
             live = test_only or self.cfg.get("live_mode", True)
+            if getattr(self, "_live_edit_mode", False):
+                self._live_edit_mode = False
+                cb = getattr(self, "_cancel_live_edit_cb", None)
+                if cb is not None and self.settings_win is not None:
+                    self.ui(cb)
             self.live_confirmed, self.live_tentative = "", ""
             if self.settings_win is not None:
                 self.ui(self._render_live)
@@ -4470,6 +4876,13 @@ class DictationEngine:
         sess = self.session
         if not sess:
             return
+        self._stopping = True
+        try:
+            self._do_stop_impl(sess)
+        finally:
+            self._stopping = False
+
+    def _do_stop_impl(self, sess):
         self._touch()
         self._set_tray_status("Memproses...")
         with self._audio_lock:
@@ -4603,6 +5016,7 @@ class DictationEngine:
         if self.cfg.get("active_profile") == "whisper_only" or not self.llama.ready:
             return text
         mode = self.cfg.get("writing_mode", "narasi")
+        style = self.cfg.get("speech_style", "alami")
         cadel_note = f"\n{CADEL_PROMPT_HINT}" if self.cfg.get("cadel_mode", True) else ""
         glos_note = ""
         if self.cfg.get("game_glossary_enabled", True):
@@ -4613,7 +5027,18 @@ class DictationEngine:
             )
             if hint:
                 glos_note = f"\n{hint}"
-        system = f"{self.cfg.get('system_prompt', '')}{cadel_note}{glos_note}\n{MODE_HINTS.get(mode, 'Mode penulisan: ' + mode)}"
+        style_note = f"\n{SPEECH_STYLE_PROMPT_HINTS.get(style, SPEECH_STYLE_PROMPT_HINTS['alami'])}"
+        examples = [s.strip() for s in (self.cfg.get("style_examples") or []) if isinstance(s, str) and s.strip()][-8:]
+        style_ex_note = ""
+        if examples:
+            style_ex_note = (
+                "\nContoh gaya bahasa sehari-hari pengguna yang harus diikuti (pilihan kata, sapaan, & nada bicara):\n"
+                + "\n".join(f"- {ex}" for ex in examples)
+            )
+        system = (
+            f"{self.cfg.get('system_prompt', '')}{cadel_note}{glos_note}{style_note}{style_ex_note}\n"
+            f"{MODE_HINTS.get(mode, 'Mode penulisan: ' + mode)}"
+        )
         try:
             res = self.llama.http.post(
                 f"http://127.0.0.1:{LLAMA_PORT}/v1/chat/completions",
@@ -4963,12 +5388,12 @@ class DictationEngine:
         )
 
     def start_tray(self):
-        init_title = f"Private Dictation ({self.last_status})"[:127]
+        init_title = f"{APP_NAME} ({self.last_status})"[:127]
         with self._tray_lock:
             self._tray_recording = False
             self._tray_title = init_title
             self.tray = pystray.Icon(
-                "PrivateDictation",
+                "MalesNgetik",
                 create_tray_icon(False),
                 init_title,
                 self._build_menu(),
@@ -5050,7 +5475,7 @@ class DictationEngine:
             return
 
         win = tk.Toplevel(self.root)
-        win.title("Pengaturan Dikte Pribadi")
+        win.title(f"Pengaturan {APP_NAME}")
         win.geometry("680x820")
         win.minsize(580, 500)
         self.settings_win = win
@@ -5116,6 +5541,8 @@ class DictationEngine:
             self._art_reset_ui_cb = None
             self._sync_settings_cb = None
             self._apply_theme_cb = None
+            self._live_edit_mode = False
+            self._cancel_live_edit_cb = None
             try:
                 win.unbind_all("<MouseWheel>")
             except Exception:
@@ -5157,6 +5584,33 @@ class DictationEngine:
         )
         dark_tog.pack(side="left")
 
+        kamus_box_ref = {"w": None}
+        style_cnt_ref = {"fn": None}
+
+        def _append_kamus_box(added_pairs):
+            kb = kamus_box_ref["w"]
+            if kb is None or not kb.winfo_exists() or not added_pairs:
+                return
+            raw_text = kb.get("1.0", "end-1c")
+            norm_added = {k.lower(): (k, v) for k, v in added_pairs.items()}
+            lines = raw_text.splitlines() if raw_text else []
+            updated_lines = []
+            seen_keys = set()
+            for ln in lines:
+                if "=" in ln:
+                    lk = ln.split("=", 1)[0].strip().lower()
+                    if lk in norm_added:
+                        k_new, v_new = norm_added[lk]
+                        updated_lines.append(f"{k_new} = {v_new}")
+                        seen_keys.add(lk)
+                        continue
+                updated_lines.append(ln)
+            for lk, (k_new, v_new) in norm_added.items():
+                if lk not in seen_keys:
+                    updated_lines.append(f"{k_new} = {v_new}")
+            kb.delete("1.0", "end")
+            kb.insert("1.0", "\n".join(updated_lines))
+
         # --- Tes Live ---
         tbox = ttk.LabelFrame(frm, text="Tes Live (kata muncul saat kamu bicara, tidak mengetik ke aplikasi lain)")
         tbox.pack(fill="x", padx=12, pady=6)
@@ -5168,10 +5622,16 @@ class DictationEngine:
             command=lambda: self.request("toggle_test"),
         )
         self.test_btn.pack(side="left")
-        self.meter = ttk.Progressbar(trow, length=200, maximum=100)
-        self.meter.pack(side="left", padx=10)
+        self.meter = ttk.Progressbar(trow, length=150, maximum=100)
+        self.meter.pack(side="left", padx=8)
         self.meter_label = ttk.Label(trow, text="Suara: -", style="Card.TLabel")
         self.meter_label.pack(side="left")
+
+        live_train_state = {"heard": ""}
+        train_btn = ttk.Button(trow, text="Edit & Latih AI")
+        train_btn.pack(side="right")
+        train_cancel_btn = ttk.Button(trow, text="Batal")
+
         self.live_box = tk.Text(tbox, height=4, wrap="word", font=("Segoe UI", 11), relief="flat", highlightthickness=1)
         self.live_box.tag_config("tent", foreground=init_pal["tent"])
         self.live_box.pack(fill="x", padx=8, pady=(2, 2))
@@ -5180,11 +5640,82 @@ class DictationEngine:
             tbox,
             text=(
                 "Teks utama = kata sudah pasti (inilah yang diketik). Abu-abu = tebakan sementara. "
-                "Kalau profil AI aktif, hasil rapi dari AI muncul di bawah setelah kamu berhenti bicara."
+                "Klik 'Edit & Latih AI' setelah bicara untuk mengoreksi kata & melatih gaya bahasa harianmu."
             ),
             wraplength=600,
             style="CardMuted.TLabel",
-        ).pack(anchor="w", padx=8, pady=(0, 6))
+        ).pack(anchor="w", padx=8, pady=(0, 2))
+        live_train_status = ttk.Label(tbox, text="", wraplength=600, style="CardMuted.TLabel")
+        live_train_status.pack(anchor="w", padx=8, pady=(0, 5))
+
+        def _exit_live_edit(restore_render=True):
+            self._live_edit_mode = False
+            if train_btn.winfo_exists():
+                train_btn.config(text="Edit & Latih AI")
+            if train_cancel_btn.winfo_exists():
+                train_cancel_btn.pack_forget()
+            if restore_render:
+                self._render_live()
+
+        def _cancel_live_edit():
+            _exit_live_edit(restore_render=True)
+            if live_train_status.winfo_exists():
+                live_train_status.config(text="")
+
+        self._cancel_live_edit_cb = _cancel_live_edit
+        train_cancel_btn.config(command=_cancel_live_edit)
+
+        def _on_train_btn():
+            if not getattr(self, "_live_edit_mode", False):
+                if self.session:
+                    live_train_status.config(text="Hentikan rekaman / Tes Live dulu sebelum mengedit & melatih.")
+                    return
+                if not self.live_confirmed.strip():
+                    live_train_status.config(text="Bicara dulu lewat Tes Live (atau hotkey), lalu klik 'Edit & Latih AI'.")
+                    return
+                live_train_state["heard"] = self.live_confirmed.strip()
+                self._live_edit_mode = True
+                if self.live_box and self.live_box.winfo_exists():
+                    self.live_box.config(state="normal")
+                    self.live_box.delete("1.0", "end")
+                    self.live_box.insert("1.0", live_train_state["heard"])
+                    self.live_box.focus_set()
+                    self.live_box.mark_set("insert", "end")
+                train_btn.config(text="Simpan Latihan")
+                train_cancel_btn.pack(side="right", padx=(0, 4))
+                live_train_status.config(
+                    text="Perbaiki kata yang salah / ubah ke gaya bahasamu di kotak atas, lalu klik 'Simpan Latihan'."
+                )
+            else:
+                edited = self.live_box.get("1.0", "end-1c").strip() if (self.live_box and self.live_box.winfo_exists()) else ""
+                _exit_live_edit(restore_render=False)
+                if not edited:
+                    self._render_live()
+                    live_train_status.config(text="Teks kosong — latihan dibatalkan.")
+                    return
+                added, ex_added = self.train_from_correction(live_train_state["heard"], edited)
+                self.live_confirmed = edited
+                self.live_tentative = ""
+                self._render_live()
+                if added:
+                    _append_kamus_box(added)
+                if style_cnt_ref["fn"]:
+                    style_cnt_ref["fn"]()
+                if added:
+                    preview = ", ".join(f"{k} -> {v}" for k, v in list(added.items())[:5])
+                    more = f" (+{len(added) - 5} lagi)" if len(added) > 5 else ""
+                    live_train_status.config(
+                        text=f"Terlatih! +{len(added)} pola ke Kamus ({preview}{more})"
+                        + (" & contoh gaya bahasa tersimpan." if ex_added else ".")
+                    )
+                elif ex_added:
+                    live_train_status.config(
+                        text="Contoh kalimat gaya bahasamu tersimpan untuk AI (tidak ada pasangan kata baru ke Kamus)."
+                    )
+                else:
+                    live_train_status.config(text="Tidak ada perubahan baru untuk dilatih.")
+
+        train_btn.config(command=_on_train_btn)
         self._render_live()
 
         # --- Cek Artikulasi & Kejernihan Mic ---
@@ -5259,31 +5790,6 @@ class DictationEngine:
         art_apply_btn.pack(side="right")
 
         art_pending_pairs = {}
-        kamus_box_ref = {"w": None}
-
-        def _append_kamus_box(added_pairs):
-            kb = kamus_box_ref["w"]
-            if kb is None or not kb.winfo_exists() or not added_pairs:
-                return
-            raw_text = kb.get("1.0", "end-1c")
-            norm_added = {k.lower(): (k, v) for k, v in added_pairs.items()}
-            lines = raw_text.splitlines() if raw_text else []
-            updated_lines = []
-            seen_keys = set()
-            for ln in lines:
-                if "=" in ln:
-                    lk = ln.split("=", 1)[0].strip().lower()
-                    if lk in norm_added:
-                        k_new, v_new = norm_added[lk]
-                        updated_lines.append(f"{k_new} = {v_new}")
-                        seen_keys.add(lk)
-                        continue
-                updated_lines.append(ln)
-            for lk, (k_new, v_new) in norm_added.items():
-                if lk not in seen_keys:
-                    updated_lines.append(f"{k_new} = {v_new}")
-            kb.delete("1.0", "end")
-            kb.insert("1.0", "\n".join(updated_lines))
 
         def _apply_pending_art_pairs():
             if not art_pending_pairs:
@@ -6137,6 +6643,46 @@ class DictationEngine:
         custom_glos_box.insert("1.0", self.cfg.get("custom_game_terms", ""))
         text_widgets.append((custom_glos_box, 10))
 
+        style_key_to_label = dict(SPEECH_STYLES)
+        style_label_to_key = {lbl: k for k, lbl in SPEECH_STYLES}
+        style_row = ttk.Frame(frm)
+        style_row.pack(fill="x", padx=12, pady=(4, 4))
+        ttk.Label(style_row, text="Gaya Bahasa Sehari-hari:").pack(side="left")
+        cur_style_key = self.cfg.get("speech_style", "alami")
+        if cur_style_key not in style_key_to_label:
+            cur_style_key = "alami"
+        style_var = tk.StringVar(value=style_key_to_label[cur_style_key])
+        style_combo = ttk.Combobox(
+            style_row,
+            textvariable=style_var,
+            values=[lbl for _, lbl in SPEECH_STYLES],
+            width=30,
+            state="readonly",
+        )
+        style_combo.pack(side="left", padx=6)
+        style_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.set_speech_style(style_label_to_key.get(style_var.get(), "alami"), persist=True),
+        )
+        style_cnt_lbl = ttk.Label(style_row, text="", style="Muted.TLabel")
+        style_cnt_lbl.pack(side="left", padx=(4, 6))
+
+        def _refresh_style_cnt():
+            if style_cnt_lbl.winfo_exists():
+                n_ex = len(self.cfg.get("style_examples") or [])
+                style_cnt_lbl.config(text=f"({n_ex} contoh terlatih)")
+
+        style_cnt_ref["fn"] = _refresh_style_cnt
+        _refresh_style_cnt()
+
+        def _reset_style_examples():
+            self.clear_style_examples()
+            _refresh_style_cnt()
+            if live_train_status.winfo_exists():
+                live_train_status.config(text="Contoh gaya bahasa direset (Kamus Koreksi tetap aman).")
+
+        ttk.Button(style_row, text="Reset Contoh", command=_reset_style_examples).pack(side="right")
+
         ttk.Label(frm, text="Kamus Koreksi / Cadel (kata salah = kata benar, 1 per baris):").pack(anchor="w", padx=12)
         kamus_box = _make_scrolled_text(frm, height=3, pack_kw={"padx": 12, "pady": (2, 6)}, card_style=False)
         kamus_box.insert("1.0", "\n".join(f"{k} = {v}" for k, v in self.cfg.get("kamus_koreksi", {}).items()))
@@ -6163,6 +6709,9 @@ class DictationEngine:
                 prof_var.set(self.cfg.get("active_profile", "whisper_only"))
             if field in (None, "writing_mode"):
                 mode_var.set(self.cfg.get("writing_mode", "narasi"))
+            if field in (None, "speech_style"):
+                sk = self.cfg.get("speech_style", "alami")
+                style_var.set(style_key_to_label.get(sk, style_key_to_label["alami"]))
             if field in (None, "input_device"):
                 fill_mics()
 
@@ -6251,6 +6800,7 @@ class DictationEngine:
             self.cfg["blocked_apps"] = [x.strip().lower() for x in blk_var.get().split(",") if x.strip()]
             self.cfg["ignore_injected_hotkey"] = bool(inj_var.get())
             self.cfg["writing_mode"] = mode_var.get()
+            self.cfg["speech_style"] = style_label_to_key.get(style_var.get(), "alami")
             self.cfg["active_profile"] = prof_var.get()
             self.cfg["models"] = {"4B": m4_var.get().strip(), "9B": m9_var.get().strip()}
             self.cfg["kamus_koreksi"] = kamus
@@ -6334,6 +6884,8 @@ class DictationEngine:
             self._art_reset_ui_cb = None
             self._sync_settings_cb = None
             self._apply_theme_cb = None
+            self._live_edit_mode = False
+            self._cancel_live_edit_cb = None
             try:
                 self.settings_win.destroy()
             except Exception:
@@ -6362,6 +6914,11 @@ def set_low_priority():
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MalesNgetik.App")
+        except Exception:
+            pass
     if not _acquire_single_instance():
         _signal_existing_instance()
         write_log("Aplikasi sudah berjalan di system tray; memberi sinyal buka Pengaturan.")
